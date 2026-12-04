@@ -1,0 +1,86 @@
+title: Metamorphosis
+baseURL: https://c2j.github.io/metamorphosis/
+defaultContentLanguage: en
+enableGitInfo: true
+enableRobotsTXT: true
+timeZone: UTC
+
+languages:
+  en:
+    label: English
+    locale: en-US
+    weight: 1
+    title: Metamorphosis
+    params:
+      description: SQL semantic rewriting and data-quality probe engine built on ogsql-parser AST.
+    menus:
+      main:
+        - identifier: docs
+          name: Docs
+          pageRef: /docs
+          weight: 10
+        - identifier: releases
+          name: Releases
+          pageRef: /release
+          weight: 20
+        - identifier: offline-docs
+          name: Offline docs
+          url: https://c2j.github.io/metamorphosis/metamorphosis-docs-offline.zip
+          weight: 30
+  zh:
+    label: 简体中文
+    locale: zh-CN
+    weight: 2
+    title: Metamorphosis
+    hasCJKLanguage: true
+    params:
+      description: 基于 ogsql-parser AST 的 SQL 语义重写与数据质量探针引擎。
+      time_format_default: 2006年1月2日
+      time_format_blog: 2006年1月2日
+    menus:
+      main:
+        - identifier: docs
+          name: 文档
+          pageRef: /docs
+          weight: 10
+        - identifier: releases
+          name: 版本
+          pageRef: /release
+          weight: 20
+        - identifier: offline-docs
+          name: 离线包
+          url: https://c2j.github.io/metamorphosis/metamorphosis-docs-offline.zip
+          weight: 30
+
+markup:
+  goldmark:
+    renderer:
+      unsafe: false
+    parser:
+      attribute:
+        block: true
+      wrapStandAloneImageWithinParagraph: false
+  highlight:
+    noClasses: false
+
+outputs:
+  home: [HTML, RSS, markdown, LLMS]
+  page: [HTML, markdown]
+  section: [HTML, RSS, print, markdown]
+
+params:
+  offline_search: true
+  copyright:
+    authors: Metamorphosis contributors
+  github_repo: https://github.com/c2j/metamorphosis
+  github_branch: main
+  github_subdir: docs
+  ui:
+    dark_mode: true
+    section_index: cards
+    sidebar_menu_foldable: true
+    backlinks: true
+
+module:
+  imports:
+    - path: github.com/pgsty/oink
