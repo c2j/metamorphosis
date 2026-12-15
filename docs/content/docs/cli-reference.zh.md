@@ -61,8 +61,9 @@ metamorphosis verify <original.sql> <rewritten.sql> \
 - `--engine` 默认为 `qed`（内嵌 Z3）；`verieql` 选择有界验证器。
 - `--bound` 设置验证边界（默认 `2`）。
 - `-o/--output` 默认为 `text`。
+- `--fail-on-inconclusive` 在 `Unknown`/`Timeout` 结果时以状态码 `2` 退出（默认关闭）。
 
-详见[验证](verification/)。
+退出码：`0` = `Equivalent`（或未加该 flag 时的不确定结果），`1` = 证明 `NotEquivalent`/用法错误，`2` = 开启 `--fail-on-inconclusive` 时的不确定结果。`qed` 编码的建模边界详见[验证](verification/)。
 
 ## inline {#inline}
 

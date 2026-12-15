@@ -61,8 +61,9 @@ metamorphosis verify <original.sql> <rewritten.sql> \
 - `--engine` defaults to `qed` (embedded Z3); `verieql` selects the bounded verifier.
 - `--bound` sets the verification bound (default `2`).
 - `-o/--output` defaults to `text`.
+- `--fail-on-inconclusive` exits with status `2` on `Unknown`/`Timeout` results (off by default).
 
-See [Verification](verification/).
+Exit codes: `0` = `Equivalent` (or inconclusive without the flag), `1` = proven `NotEquivalent`/usage error, `2` = inconclusive with `--fail-on-inconclusive`. See [Verification](verification/) for the modeling boundaries of the `qed` encoding.
 
 ## inline {#inline}
 

@@ -11,6 +11,32 @@
 //! 3. [`translator`] — ogsql-parser AST → QED Relation translator
 //! 4. [`prover`] — QED prover binary harness
 //! 5. [`verify`] — End-to-end verification pipeline
+//!
+//! # Modeling boundaries (proof strength)
+//!
+//! The embedded Z3 encoding ([`z3_solver`]) is a *syntactic* encoding, not a
+//! full SQL semantics model. Trust `Equivalent`/`NotEquivalent` results as
+//! follows:
+//!
+//! - **Literals**: `String`/`Float` literals are interned by exact value
+//!   (hex-encoded symbol names) and asserted pairwise distinct within one
+//!   verification run across the two compared queries. `Int`/`Bool` literals
+//!   are exact. Distinctness is *not* asserted across types (e.g. `'1'` vs
+//!   `1.0`) and does not carry over between separate `verify` invocations.
+//! - **Functions & unknown operators**: `QedExpr::Function` and unsupported
+//!   binary ops encode as uninterpreted constants keyed by their structural
+//!   payload. Identical calls share one symbol; different calls get
+//!   different symbols. Function *semantics* (e.g. `UPPER` vs `LOWER`
+//!   relationships) are **not** modeled — equivalences that depend on them
+//!   may return `Unknown`/`NotEquivalent` and should be reviewed manually.
+//! - **NULL / three-valued logic**: only a single `SQL_NULL` constant is
+//!   modeled; SQL three-valued logic (`NULL` comparisons, `NOT IN` with
+//!   nullable columns, etc.) is **not** faithfully encoded. Results
+//!   involving nullable columns should be treated as advisory and checked
+//!   manually or against real data.
+//!
+//! When a rewrite touches any of the above, prefer `--fail-on-inconclusive`
+//! and human review over trusting an `Equivalent` verdict blindly.
 
 pub mod ir;
 pub mod prover;

@@ -3,6 +3,26 @@
 //! Encodes QED relational algebra as Z3 constraints over uninterpreted table
 //! functions. Two queries Q1, Q2 are equivalent iff for all t. Q1(t) iff Q2(t).
 //! We check the contrapositive: exists t. Q1(t) xor Q2(t) is UNSAT => Equivalent.
+//!
+//! # Encoding notes and modeling boundaries
+//!
+//! - `String`/`Float` literals intern by exact value: symbol names are the
+//!   hex encoding of (kind, value bytes) — no hashing, so distinct values can
+//!   never alias. `assert_literal_distinctness` additionally asserts
+//!   `Int::distinct` over every distinct String/Float literal collected from
+//!   *both* queries of the pair under verification, so e.g. `'A'` and `'B'`
+//!   cannot be equated by the solver. Distinctness is per-run and per-type:
+//!   it does not relate `'1'` (string) to `1.0` (float), nor literals across
+//!   separate verification runs.
+//! - `QedExpr::Function` and unknown binary operators encode as uninterpreted
+//!   Z3 constants keyed by a hex encoding of their `serde_json` structural
+//!   payload (`fn_*` / `bop_*`). This gives *syntactic* determinism only:
+//!   identical subexpressions share a symbol, different ones do not — but no
+//!   function/operator semantics are modeled. Equivalences that depend on
+//!   function semantics are outside the proof's scope.
+//! - `QedExpr::Null` maps to a single `SQL_NULL` constant; SQL three-valued
+//!   logic is not modeled. See the crate-level docs in `lib.rs` for the full
+//!   list of boundaries and which verdicts are trustworthy.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
