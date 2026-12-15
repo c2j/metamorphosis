@@ -137,6 +137,22 @@ fn run_verify_qed(
         "json" => print_qed_json(&result),
         _ => print_qed_text(&result),
     }
+
+    exit_1_if_qed_not_equivalent(&result);
+}
+
+/// Exit-code contract (issue #47): exit `1` when the prover returns a proven
+/// `NotEquivalent` counterexample so the command can gate CI pipelines.
+/// `Equivalent`, `Unknown` and `Timeout` keep exit `0` — inconclusive
+/// results are not failures (existing tests rely on this).
+fn exit_1_if_qed_not_equivalent(result: &VerificationResult) -> ! {
+    if matches!(
+        result.proof,
+        metamorphosis_qed::prover::ProofResult::NotEquivalent { .. }
+    ) {
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 // ── VeriEQL engine ──────────────────────────────────────────────────────
@@ -170,6 +186,12 @@ fn run_verify_verieql(
     match output {
         "json" => print_verieql_json(&result, original_sql, rewritten_sql),
         _ => print_verieql_text(&result, original_sql, rewritten_sql),
+    }
+
+    // Same exit-code contract as the QED engine (issue #47): exit 1 only on
+    // a proven NotEquivalent result.
+    if matches!(result.result, ProofResult::NotEquivalent { .. }) {
+        std::process::exit(1);
     }
 }
 

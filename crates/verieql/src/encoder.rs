@@ -93,7 +93,9 @@ pub fn encode_expr_int(
                 }
             }
         }
-        Expr::SqlNull => Ok(Int::fresh_const("SQL_NULL")),
+        // Single shared constant (not fresh_const): NULL must denote the same
+        // value on both sides of the equivalence check.
+        Expr::SqlNull => Ok(Int::new_const("SQL_NULL")),
         Expr::UnaryOp {
             op: UnaryOp::Neg,
             expr: inner,

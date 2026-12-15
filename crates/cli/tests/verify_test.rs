@@ -586,3 +586,112 @@ fn test_verify_legacy_schema_still_works_verieql() {
         stdout
     );
 }
+
+/// Verify the issue #47 repro: `BETWEEN` with a string literal must prove
+/// Equivalent against its expanded form (QED engine).
+#[test]
+fn test_verify_between_string_literal_equivalent_qed() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = write_file(
+        &dir,
+        "orig.sql",
+        "SELECT id FROM orders WHERE id BETWEEN 100 AND 100 AND status <> 'CANCELLED'",
+    );
+    let rewritten = write_file(
+        &dir,
+        "rewritten.sql",
+        "SELECT id FROM orders WHERE id = 100 AND status <> 'CANCELLED'",
+    );
+    let schema = write_json_schema(
+        &dir,
+        "schema.json",
+        &[("orders", &[("id", "integer"), ("status", "varchar(20)")])],
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_metamorphosis"))
+        .arg("verify")
+        .arg(orig.to_str().unwrap())
+        .arg(rewritten.to_str().unwrap())
+        .arg("--schema")
+        .arg(schema.to_str().unwrap())
+        .output()
+        .expect("Failed to run metamorphosis verify");
+
+    assert!(
+        output.status.success(),
+        "verify BETWEEN vs = with string literal should succeed. stderr: {}",
+        str::from_utf8(&output.stderr).unwrap()
+    );
+    let stdout = str::from_utf8(&output.stdout).unwrap();
+    assert!(
+        stdout.contains("✓ Equivalent"),
+        "BETWEEN with string literal should be Equivalent, got: {}",
+        stdout
+    );
+}
+
+/// Verify exit-code contract (issue #47): a proven `NotEquivalent` result
+/// must exit with code 1 so the command can gate CI pipelines.
+#[test]
+fn test_verify_not_equivalent_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = write_file(&dir, "orig.sql", "SELECT id FROM users WHERE id = 1");
+    let rewritten = write_file(&dir, "rewritten.sql", "SELECT id FROM users WHERE id = 2");
+    let schema = write_json_schema(&dir, "schema.json", &[("users", &[("id", "integer")])]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_metamorphosis"))
+        .arg("verify")
+        .arg(orig.to_str().unwrap())
+        .arg(rewritten.to_str().unwrap())
+        .arg("--schema")
+        .arg(schema.to_str().unwrap())
+        .output()
+        .expect("Failed to run metamorphosis verify");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "NotEquivalent should exit 1. stderr: {}",
+        str::from_utf8(&output.stderr).unwrap()
+    );
+    let stdout = str::from_utf8(&output.stdout).unwrap();
+    assert!(
+        stdout.contains("Not Equivalent"),
+        "stdout should report Not Equivalent, got: {}",
+        stdout
+    );
+}
+
+/// Verify exit-code contract (issue #47): a proven `NotEquivalent` result
+/// from the VeriEQL engine must also exit with code 1.
+#[test]
+fn test_verify_not_equivalent_exits_1_verieql() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = write_file(&dir, "orig.sql", "SELECT id FROM users WHERE id = 1");
+    let rewritten = write_file(&dir, "rewritten.sql", "SELECT id FROM users WHERE id = 2");
+    let schema = write_json_schema(&dir, "schema.json", &[("users", &[("id", "integer")])]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_metamorphosis"))
+        .arg("verify")
+        .arg(orig.to_str().unwrap())
+        .arg(rewritten.to_str().unwrap())
+        .arg("--schema")
+        .arg(schema.to_str().unwrap())
+        .arg("--engine")
+        .arg("verieql")
+        .output()
+        .expect("Failed to run metamorphosis verify --engine verieql");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "VeriEQL NotEquivalent should exit 1. stderr: {}",
+        str::from_utf8(&output.stderr).unwrap()
+    );
+    let stdout = str::from_utf8(&output.stdout).unwrap();
+    assert!(
+        stdout.contains("Not Equivalent"),
+        "stdout should report Not Equivalent, got: {}",
+        stdout
+    );
+}

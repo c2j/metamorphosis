@@ -373,9 +373,13 @@ fn encode_expr(expr: &QedExpr, vars: &[Int]) -> Result<Dynamic, ProverError> {
         QedExpr::Literal { value } => match value {
             QedValue::Integer { value: v } => Ok(Dynamic::from(Int::from_i64(*v))),
             QedValue::Boolean { value: v } => Ok(Dynamic::from(Bool::from_bool(*v))),
-            QedValue::String { .. } | QedValue::Float { .. } => {
-                Ok(Dynamic::from(Int::fresh_const("lit")))
+            QedValue::String { value } => {
+                Ok(Dynamic::from(intern_literal("str", value.as_bytes())))
             }
+            QedValue::Float { value } => Ok(Dynamic::from(intern_literal(
+                "f64",
+                &value.to_bits().to_le_bytes(),
+            ))),
         },
         QedExpr::BinOp { op, left, right } => {
             let l = encode_expr(left, vars)?;
@@ -412,6 +416,23 @@ fn encode_expr(expr: &QedExpr, vars: &[Int]) -> Result<Dynamic, ProverError> {
             ))
         }
     }
+}
+
+/// Intern a String/Float literal as a deterministic Z3 constant keyed by
+/// (kind, value). `fresh_const` would create a new unconstrained variable per
+/// occurrence, letting the same literal take different values on the two
+/// sides of an equivalence check and causing false `NotEquivalent` results
+/// (e.g. `x BETWEEN 'a' AND 'b'` vs its expansion). Z3 interns constants by
+/// name, so equal literals share one symbol across expressions and queries.
+fn intern_literal(kind: &str, value: &[u8]) -> Int {
+    // FNV-1a over the kind tag and raw value bytes.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in kind.as_bytes().iter().chain(value.iter()) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let name = format!("lit_{hash:016x}");
+    Int::new_const(name.as_str())
 }
 
 fn encode_binop(op: &str, left: &Dynamic, right: &Dynamic) -> Result<Dynamic, ProverError> {
