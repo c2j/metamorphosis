@@ -436,15 +436,24 @@ fn test_verify_exists_to_join_json_schema_no_pk() {
         .output()
         .expect("Failed to run metamorphosis verify");
 
-    assert!(
-        output.status.success(),
-        "verify command itself should succeed. stderr: {}",
-        str::from_utf8(&output.stderr).unwrap()
-    );
+    // Exit-code contract (issue #47): a proven NotEquivalent exits 1, while
+    // inconclusive results (Unknown/Timeout) exit 0 by default. Assert the
+    // verdict and the exit code consistently instead of requiring success().
     let stdout = str::from_utf8(&output.stdout).unwrap();
     assert!(
-        !stdout.contains("Equivalent"),
+        !stdout.contains("✓ Equivalent"),
         "Without PK info, equivalent JOIN should NOT be provable. This is the #39 gap. Got: {}",
+        stdout
+    );
+    let expected_code = if stdout.contains("Not Equivalent") {
+        1
+    } else {
+        0
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(expected_code),
+        "exit code must match the verdict (Not Equivalent -> 1, else 0). stdout: {}",
         stdout
     );
 }
@@ -659,6 +668,88 @@ fn test_verify_not_equivalent_exits_1() {
         stdout.contains("Not Equivalent"),
         "stdout should report Not Equivalent, got: {}",
         stdout
+    );
+}
+
+/// Verify `--fail-on-inconclusive`: an Unknown verification result exits 2
+/// when the flag is set (issue #47 exit-code contract).
+#[test]
+fn test_verify_fail_on_inconclusive_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = write_file(
+        &dir,
+        "orig.sql",
+        "SELECT o.order_id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id)",
+    );
+    let rewritten = write_file(
+        &dir,
+        "rewritten.sql",
+        "SELECT o.order_id FROM orders o JOIN users u ON u.id = o.user_id",
+    );
+    let schema = write_json_schema(
+        &dir,
+        "schema.json",
+        &[
+            (
+                "orders",
+                &[
+                    ("order_id", "integer"),
+                    ("user_id", "integer"),
+                    ("amount", "numeric"),
+                ],
+            ),
+            ("users", &[("id", "integer"), ("name", "varchar(100)")]),
+        ],
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_metamorphosis"))
+        .arg("verify")
+        .arg(orig.to_str().unwrap())
+        .arg(rewritten.to_str().unwrap())
+        .arg("--schema")
+        .arg(schema.to_str().unwrap())
+        .arg("--fail-on-inconclusive")
+        .output()
+        .expect("Failed to run metamorphosis verify --fail-on-inconclusive");
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "Unknown result with --fail-on-inconclusive should exit 2. stderr: {}",
+        str::from_utf8(&output.stderr).unwrap()
+    );
+    let stdout = str::from_utf8(&output.stdout).unwrap();
+    assert!(
+        stdout.contains("Unknown"),
+        "stdout should report Unknown, got: {}",
+        stdout
+    );
+}
+
+/// Verify `--fail-on-inconclusive` does not change the NotEquivalent exit
+/// code: a proven counterexample still exits 1.
+#[test]
+fn test_verify_not_equivalent_exits_1_with_fail_on_inconclusive() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = write_file(&dir, "orig.sql", "SELECT id FROM users WHERE id = 1");
+    let rewritten = write_file(&dir, "rewritten.sql", "SELECT id FROM users WHERE id = 2");
+    let schema = write_json_schema(&dir, "schema.json", &[("users", &[("id", "integer")])]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_metamorphosis"))
+        .arg("verify")
+        .arg(orig.to_str().unwrap())
+        .arg(rewritten.to_str().unwrap())
+        .arg("--schema")
+        .arg(schema.to_str().unwrap())
+        .arg("--fail-on-inconclusive")
+        .output()
+        .expect("Failed to run metamorphosis verify --fail-on-inconclusive");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "NotEquivalent should still exit 1 with --fail-on-inconclusive. stderr: {}",
+        str::from_utf8(&output.stderr).unwrap()
     );
 }
 

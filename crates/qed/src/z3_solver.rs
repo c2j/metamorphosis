@@ -4,7 +4,8 @@
 //! functions. Two queries Q1, Q2 are equivalent iff for all t. Q1(t) iff Q2(t).
 //! We check the contrapositive: exists t. Q1(t) xor Q2(t) is UNSAT => Equivalent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::ops::{Add, Mul, Sub};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -55,6 +56,7 @@ pub fn solve_equivalence(input: &QedInput) -> Result<ProofResult, ProverError> {
         let q2 = encode_relation(&input.queries[1], &output_vars, &schema_map, &table_funcs)?;
 
         let solver = Solver::new();
+        assert_literal_distinctness(&solver, &input.queries);
         solver.assert(q1.eq(&q2).not());
 
         match solver.check() {
@@ -374,9 +376,9 @@ fn encode_expr(expr: &QedExpr, vars: &[Int]) -> Result<Dynamic, ProverError> {
             QedValue::Integer { value: v } => Ok(Dynamic::from(Int::from_i64(*v))),
             QedValue::Boolean { value: v } => Ok(Dynamic::from(Bool::from_bool(*v))),
             QedValue::String { value } => {
-                Ok(Dynamic::from(intern_literal("str", value.as_bytes())))
+                Ok(Dynamic::from(literal_symbol("str", value.as_bytes())))
             }
-            QedValue::Float { value } => Ok(Dynamic::from(intern_literal(
+            QedValue::Float { value } => Ok(Dynamic::from(literal_symbol(
                 "f64",
                 &value.to_bits().to_le_bytes(),
             ))),
@@ -384,7 +386,7 @@ fn encode_expr(expr: &QedExpr, vars: &[Int]) -> Result<Dynamic, ProverError> {
         QedExpr::BinOp { op, left, right } => {
             let l = encode_expr(left, vars)?;
             let r = encode_expr(right, vars)?;
-            encode_binop(op, &l, &r)
+            encode_binop(op, &l, &r, left, right)
         }
         QedExpr::UnOp { op, expr: inner } => {
             let v = encode_expr(inner, vars)?;
@@ -403,9 +405,15 @@ fn encode_expr(expr: &QedExpr, vars: &[Int]) -> Result<Dynamic, ProverError> {
             }
         }
         QedExpr::Null => Ok(Dynamic::from(Int::new_const("SQL_NULL"))),
-        QedExpr::Function { name, .. } => {
-            tracing::warn!("uninterpreted function '{name}' -> fresh variable");
-            Ok(Dynamic::from(Int::fresh_const("fn")))
+        QedExpr::Function { name, args } => {
+            // Uninterpreted function: deterministic symbol keyed by name +
+            // argument structure so identical calls share one constant while
+            // different calls stay distinct uninterpreted constants.
+            let payload =
+                serde_json::to_vec(&(name, args)).expect("QedExpr serialization is infallible");
+            let sym = deterministic_symbol("fn", &payload);
+            tracing::debug!("uninterpreted function '{name}' -> {sym}");
+            Ok(Dynamic::from(Int::new_const(sym.as_str())))
         }
         QedExpr::Quantified { .. } => {
             tracing::warn!("quantified expression cannot be soundly encoded");
@@ -418,24 +426,157 @@ fn encode_expr(expr: &QedExpr, vars: &[Int]) -> Result<Dynamic, ProverError> {
     }
 }
 
-/// Intern a String/Float literal as a deterministic Z3 constant keyed by
-/// (kind, value). `fresh_const` would create a new unconstrained variable per
-/// occurrence, letting the same literal take different values on the two
-/// sides of an equivalence check and causing false `NotEquivalent` results
-/// (e.g. `x BETWEEN 'a' AND 'b'` vs its expansion). Z3 interns constants by
-/// name, so equal literals share one symbol across expressions and queries.
-fn intern_literal(kind: &str, value: &[u8]) -> Int {
-    // FNV-1a over the kind tag and raw value bytes.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in kind.as_bytes().iter().chain(value.iter()) {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let name = format!("lit_{hash:016x}");
+/// Encode a String/Float literal as a Z3 constant whose name is the exact
+/// hex encoding of (kind, value bytes). No hashing: distinct literal values
+/// can never alias to the same symbol. `fresh_const` would create a new
+/// unconstrained variable per occurrence, letting the same literal take
+/// different values on the two sides of an equivalence check and causing
+/// false `NotEquivalent` results (e.g. `x BETWEEN 'a' AND 'b'` vs its
+/// expansion). Z3 interns constants by name, so equal literals share one
+/// symbol across expressions and queries.
+fn literal_symbol(kind: &str, value: &[u8]) -> Int {
+    let mut name = String::with_capacity(5 + kind.len() + value.len() * 2);
+    name.push_str("lit_");
+    name.push_str(kind);
+    name.push('_');
+    push_hex(&mut name, value);
     Int::new_const(name.as_str())
 }
 
-fn encode_binop(op: &str, left: &Dynamic, right: &Dynamic) -> Result<Dynamic, ProverError> {
+/// Build a deterministic Z3 symbol name `prefix_<hex(payload)>`.
+fn deterministic_symbol(prefix: &str, payload: &[u8]) -> String {
+    let mut name = String::with_capacity(prefix.len() + 1 + payload.len() * 2);
+    name.push_str(prefix);
+    name.push('_');
+    push_hex(&mut name, payload);
+    name
+}
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+}
+
+/// Assert that distinct String/Float literal values map to distinct Z3
+/// constants. Without this, two different literals (e.g. `'A'` and `'B'`)
+/// are independent free integers the solver may equate, producing false
+/// counterexamples such as `s = 'A' AND s <> 'B'` vs `s = 'A'`.
+fn assert_literal_distinctness(solver: &Solver, queries: &[QedRelation; 2]) {
+    let mut strings = BTreeSet::new();
+    let mut floats = BTreeSet::new();
+    for q in queries {
+        collect_relation_literals(q, &mut strings, &mut floats);
+    }
+    for (kind, values) in [("str", strings), ("f64", floats)] {
+        if values.len() < 2 {
+            continue;
+        }
+        let consts: Vec<Int> = values.iter().map(|v| literal_symbol(kind, v)).collect();
+        solver.assert(Int::distinct(&consts));
+    }
+}
+
+fn collect_relation_literals(
+    rel: &QedRelation,
+    strings: &mut BTreeSet<Vec<u8>>,
+    floats: &mut BTreeSet<Vec<u8>>,
+) {
+    match rel {
+        QedRelation::Scan { .. } => {}
+        QedRelation::Filter { condition, input } => {
+            collect_expr_literals(condition, strings, floats);
+            collect_relation_literals(input, strings, floats);
+        }
+        QedRelation::Project { exprs, input } => {
+            for e in exprs {
+                collect_expr_literals(e, strings, floats);
+            }
+            collect_relation_literals(input, strings, floats);
+        }
+        QedRelation::Join {
+            left,
+            right,
+            condition,
+        } => {
+            collect_relation_literals(left, strings, floats);
+            collect_relation_literals(right, strings, floats);
+            if let Some(c) = condition {
+                collect_expr_literals(c, strings, floats);
+            }
+        }
+        QedRelation::Union { left, right }
+        | QedRelation::Intersect { left, right }
+        | QedRelation::Except { left, right } => {
+            collect_relation_literals(left, strings, floats);
+            collect_relation_literals(right, strings, floats);
+        }
+        QedRelation::Distinct { input } => {
+            collect_relation_literals(input, strings, floats);
+        }
+        QedRelation::QOp { args, input, .. } => {
+            for a in args {
+                collect_expr_literals(a, strings, floats);
+            }
+            collect_relation_literals(input, strings, floats);
+        }
+        QedRelation::Values { rows } => {
+            for row in rows {
+                for e in row {
+                    collect_expr_literals(e, strings, floats);
+                }
+            }
+        }
+        QedRelation::Aggregate { aggs, input, .. } => {
+            for agg in aggs {
+                if let crate::ir::QedAggArg::Expr(e) = &agg.arg {
+                    collect_expr_literals(e, strings, floats);
+                }
+            }
+            collect_relation_literals(input, strings, floats);
+        }
+    }
+}
+
+fn collect_expr_literals(
+    expr: &QedExpr,
+    strings: &mut BTreeSet<Vec<u8>>,
+    floats: &mut BTreeSet<Vec<u8>>,
+) {
+    match expr {
+        QedExpr::Literal { value } => match value {
+            QedValue::String { value } => {
+                strings.insert(value.as_bytes().to_vec());
+            }
+            QedValue::Float { value } => {
+                floats.insert(value.to_bits().to_le_bytes().to_vec());
+            }
+            _ => {}
+        },
+        QedExpr::BinOp { left, right, .. } => {
+            collect_expr_literals(left, strings, floats);
+            collect_expr_literals(right, strings, floats);
+        }
+        QedExpr::UnOp { expr, .. } => collect_expr_literals(expr, strings, floats),
+        QedExpr::Function { args, .. } => {
+            for a in args {
+                collect_expr_literals(a, strings, floats);
+            }
+        }
+        QedExpr::Quantified { subquery, .. } => {
+            collect_relation_literals(subquery, strings, floats);
+        }
+        _ => {}
+    }
+}
+
+fn encode_binop(
+    op: &str,
+    left: &Dynamic,
+    right: &Dynamic,
+    left_expr: &QedExpr,
+    right_expr: &QedExpr,
+) -> Result<Dynamic, ProverError> {
     match op {
         "eq" => {
             let (l, r) = unify_eq_sorts(left, right)?;
@@ -466,8 +607,14 @@ fn encode_binop(op: &str, left: &Dynamic, right: &Dynamic) -> Result<Dynamic, Pr
         "gt" | "lt" | "gte" | "lte" => encode_cmp(op, left, right),
         "add" | "sub" | "mul" => encode_arith(op, left, right),
         _ => {
-            tracing::warn!("unknown binary op '{op}' -> fresh Bool");
-            Ok(Dynamic::from(Bool::fresh_const("bop")))
+            // Unsupported operator: deterministic uninterpreted Bool keyed by
+            // (op, left, right) structure — identical subexpressions share one
+            // symbol instead of getting independent fresh variables.
+            let payload = serde_json::to_vec(&(op, left_expr, right_expr))
+                .expect("QedExpr serialization is infallible");
+            let sym = deterministic_symbol("bop", &payload);
+            tracing::warn!("unknown binary op '{op}' -> {sym}");
+            Ok(Dynamic::from(Bool::new_const(sym.as_str())))
         }
     }
 }
