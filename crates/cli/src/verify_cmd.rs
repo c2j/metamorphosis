@@ -25,6 +25,16 @@ pub enum Engine {
     Verieql,
 }
 
+/// Options shared by both verification engines.
+pub struct VerifyOptions<'a> {
+    /// Output format: `"text"` or `"json"`.
+    pub output: &'a str,
+    /// VeriEQL tuple bound (unused by the QED engine).
+    pub bound: usize,
+    /// Exit with status 2 when the result is inconclusive (Unknown/Timeout).
+    pub fail_on_inconclusive: bool,
+}
+
 /// A table's schema entry in JSON — supports both legacy and new formats.
 ///
 /// # Legacy format (backward compatible)
@@ -74,9 +84,8 @@ pub fn run_verify(
     rewritten: PathBuf,
     schema_path: Option<PathBuf>,
     sql_dir: Option<PathBuf>,
-    output: &str,
     engine: Engine,
-    bound: usize,
+    opts: VerifyOptions<'_>,
 ) {
     let original_sql = read_file(&original);
     let rewritten_sql = read_file(&rewritten);
@@ -89,16 +98,11 @@ pub fn run_verify(
             &rewritten,
             schema_path,
             sql_dir,
-            output,
+            &opts,
         ),
-        Engine::Verieql => run_verify_verieql(
-            &original_sql,
-            &rewritten_sql,
-            schema_path,
-            sql_dir,
-            output,
-            bound,
-        ),
+        Engine::Verieql => {
+            run_verify_verieql(&original_sql, &rewritten_sql, schema_path, sql_dir, &opts)
+        }
     }
 }
 
@@ -111,7 +115,7 @@ fn run_verify_qed(
     rewritten_path: &Path,
     schema_path: Option<PathBuf>,
     sql_dir: Option<PathBuf>,
-    output: &str,
+    opts: &VerifyOptions<'_>,
 ) {
     let schema = load_rich_schema(schema_path, sql_dir);
 
@@ -133,10 +137,27 @@ fn run_verify_qed(
         }
     };
 
-    match output {
+    match opts.output {
         "json" => print_qed_json(&result),
         _ => print_qed_text(&result),
     }
+
+    exit_with_qed_code(&result, opts.fail_on_inconclusive);
+}
+
+/// Exit-code contract (issue #47): `1` for a proven `NotEquivalent`
+/// counterexample; `2` for inconclusive results (`Unknown`/`Timeout`) when
+/// `--fail-on-inconclusive` is set; `0` otherwise so the command can gate CI
+/// pipelines without failing on undecidable cases by default.
+fn exit_with_qed_code(result: &VerificationResult, fail_on_inconclusive: bool) -> ! {
+    use metamorphosis_qed::prover::ProofResult as QedProof;
+    let code = match &result.proof {
+        QedProof::NotEquivalent { .. } => 1,
+        QedProof::Equivalent => 0,
+        _ if fail_on_inconclusive => 2,
+        _ => 0,
+    };
+    std::process::exit(code);
 }
 
 // ── VeriEQL engine ──────────────────────────────────────────────────────
@@ -146,8 +167,7 @@ fn run_verify_verieql(
     rewritten_sql: &str,
     schema_path: Option<PathBuf>,
     sql_dir: Option<PathBuf>,
-    output: &str,
-    bound: usize,
+    opts: &VerifyOptions<'_>,
 ) {
     let schema = load_verieql_schema(schema_path, sql_dir);
     let constraints = serde_json::json!(null);
@@ -157,7 +177,7 @@ fn run_verify_verieql(
         rewritten_sql,
         &schema,
         &constraints,
-        Bound(bound),
+        Bound(opts.bound),
         Semantics::Bag,
     ) {
         Ok(report) => report,
@@ -167,10 +187,19 @@ fn run_verify_verieql(
         }
     };
 
-    match output {
+    match opts.output {
         "json" => print_verieql_json(&result, original_sql, rewritten_sql),
         _ => print_verieql_text(&result, original_sql, rewritten_sql),
     }
+
+    // Same exit-code contract as the QED engine (issue #47): 1 on a proven
+    // NotEquivalent, 2 on Unknown when --fail-on-inconclusive is set.
+    let code = match &result.result {
+        ProofResult::NotEquivalent { .. } => 1,
+        ProofResult::Unknown { .. } if opts.fail_on_inconclusive => 2,
+        _ => 0,
+    };
+    std::process::exit(code);
 }
 
 // ── Schema loading ───────────────────────────────────────────────────────

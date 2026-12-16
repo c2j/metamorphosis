@@ -95,13 +95,20 @@ pub fn verify_rewrite_with_names(
         help: format!("Verify semantic equivalence for rule '{rule_id}'"),
     };
 
-    let proof = crate::prover::run_prover(&input, prover_config, schema_name_map)?;
+    // Identical SQL is trivially equivalent — skip the prover entirely.
+    let original_sql = SqlFormatter::new().format_statement(original);
+    let rewritten_sql = SqlFormatter::new().format_statement(rewritten);
+    let proof = if original_sql == rewritten_sql {
+        ProofResult::Equivalent
+    } else {
+        crate::prover::run_prover(&input, prover_config, schema_name_map)?
+    };
     let elapsed = start.elapsed().as_millis() as u64;
 
     Ok(VerificationResult {
         rule_id: rule_id.to_string(),
-        original_sql: SqlFormatter::new().format_statement(original),
-        rewritten_sql: SqlFormatter::new().format_statement(rewritten),
+        original_sql,
+        rewritten_sql,
         proof,
         elapsed_ms: elapsed,
         original_columns: orig_columns,

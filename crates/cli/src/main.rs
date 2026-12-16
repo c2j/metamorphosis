@@ -184,6 +184,9 @@ enum Command {
         bound: usize,
         #[arg(short = 'o', long, default_value = "text")]
         output: String,
+        /// Exit with status 2 when verification is inconclusive (Unknown/Timeout)
+        #[arg(long)]
+        fail_on_inconclusive: bool,
     },
     /// Replace parameters/placeholders with literal values to produce executable SQL
     Inline {
@@ -290,17 +293,21 @@ fn main() {
             engine,
             bound,
             output,
+            fail_on_inconclusive,
         } => verify_cmd::run_verify(
             original,
             rewritten,
             schema,
             sql_dir,
-            &output,
             match engine {
                 VerifyEngine::Qed => verify_cmd::Engine::Qed,
                 VerifyEngine::Verieql => verify_cmd::Engine::Verieql,
             },
-            bound,
+            verify_cmd::VerifyOptions {
+                output: &output,
+                bound,
+                fail_on_inconclusive,
+            },
         ),
         Command::Inline {
             file,

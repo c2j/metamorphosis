@@ -242,13 +242,30 @@ metamorphosis show-rules
 | `--engine <ENGINE>` | 可选 | `qed`（默认）或 `verieql` |
 | `--bound <N>` | 可选 | VeriEQL 的 bound，默认 2 |
 | `-o, --output <FORMAT>` | 可选 | `text`（默认）或 `json` |
+| `--fail-on-inconclusive` | 可选 | 结果不确定（`Unknown`/`Timeout`）时以状态码 2 退出，默认关闭 |
+
+#### 退出码
+
+| 退出码 | 含义 |
+|--------|------|
+| `0` | 证明 `Equivalent`；或未开启 `--fail-on-inconclusive` 时的 `Unknown`/`Timeout` |
+| `1` | 证明 `NotEquivalent`（存在真实反例），或验证前的用法/IO 错误 |
+| `2` | 开启 `--fail-on-inconclusive` 时的不确定结果（`Unknown`/`Timeout`） |
 
 #### QED 与 VeriEQL 的区别
 
 | 引擎 | 适用场景 | 特点 |
 |------|----------|------|
-| **qed** | 通用验证 | 基于 Q-expression 和 SMT 求解，支持主键、外键、Check 约束和 NULL 三值逻辑 |
+| **qed** | 通用验证 | 基于 Q-expression 和 SMT 求解，支持主键、外键、Check 约束；NULL 仅建模为单一常量，不完整支持三值逻辑 |
 | **verieql** | 有界验证 | 基于 OOPSLA 2024 的有界模型检测，通过 `--bound` 控制搜索范围，可能返回反例 |
+
+#### QED 建模边界
+
+`qed` 引擎的 Z3 编码是语法层编码，以下情形结论需人工复核：
+
+- **字面量**：`String`/`Float` 字面量按精确值 intern（十六进制符号名，无哈希），并在单次验证内对两个查询中的不同字面量断言两两不等；不跨类型（`'1'` vs `1.0`）、不跨验证运行。
+- **函数与未知运算符**（`UPPER`、`LIKE` 等）：编码为按结构键控的无解释常量，相同调用共享符号，但**不建模函数语义**；依赖函数行为的等价性可能返回 `Unknown`/`NotEquivalent`。
+- **NULL / 三值逻辑**：`NULL` 仅映射为单一常量，SQL 三值逻辑（`NULL` 比较、可空列 `NOT IN` 等）不被忠实编码；涉及可空列的结果仅供参考。
 
 #### 等价输出示例
 

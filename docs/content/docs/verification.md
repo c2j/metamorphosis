@@ -23,8 +23,27 @@ metamorphosis verify original.sql rewritten.sql \
 
 - Positional args: `original` and `rewritten` SQL files.
 - `--schema PATH` / `--sql-dir PATH`: schema source (mutually exclusive).
-- `--bound N`: verification bound, default `2`.
+- `--bound N`: verification bound, default `2` (VeriEQL engine).
 - `-o/--output`: `text` (default) or `json`.
+- `--fail-on-inconclusive`: exit with status `2` when the result is inconclusive (`Unknown`/`Timeout`). Off by default.
+
+## Exit codes {#exit-codes}
+
+| Code | Meaning |
+|------|---------|
+| `0` | `Equivalent` proven — or `Unknown`/`Timeout` while `--fail-on-inconclusive` is off (inconclusive results do not fail the command by default). |
+| `1` | `NotEquivalent` proven (a real counterexample exists), or a usage/IO error occurred before verification. |
+| `2` | Inconclusive result (`Unknown`/`Timeout`) **with** `--fail-on-inconclusive` set. |
+
+## Modeling boundaries {#modeling-boundaries}
+
+The `qed` engine's embedded Z3 encoding is syntactic, not a full SQL semantics model. The `verieql` engine uses a different bounded algorithm with its own scope (`--bound`). The boundaries below apply to the `qed` engine:
+
+- **Literals**: `String`/`Float` literals are interned by exact value (hex-encoded symbol names — no hashing) and asserted pairwise distinct within one verification run across the two compared queries. Distinctness is per-type and per-run: it does not relate `'1'` (string) to `1.0` (float), nor carry over between separate `verify` invocations.
+- **Functions & unknown operators**: `UPPER(x)`, `LOWER(x)`, `LIKE`, etc. encode as uninterpreted constants keyed by their structural payload. Identical calls share one symbol; different calls get different symbols — but **function semantics are not modeled**. Equivalences that depend on function behavior (e.g. `UPPER(x) = UPPER(y)` vs `x = y`) may return `Unknown`/`NotEquivalent`; review those manually.
+- **NULL / three-valued logic**: the QED encoding models `NULL` as a single constant and does **not** faithfully encode SQL three-valued logic (`NULL` comparisons, `NOT IN` over nullable columns). Results involving nullable columns are advisory — verify against real data or review manually.
+
+`Equivalent` verdicts on rewrites touching any of the above should be treated with extra scrutiny; `--fail-on-inconclusive` plus human review is the recommended posture for CI gating.
 
 ## Confidence model {#confidence}
 
