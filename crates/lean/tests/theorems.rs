@@ -1,0 +1,232 @@
+//! End-to-end tests for the three provable rewrite rules.
+//!
+//! The first three tests assert the *emitted Lean source* shape (they run
+//! everywhere). The final test runs the full pipeline (`lake build` +
+//! `lake env lean`) when a Lean toolchain is available; it is skipped
+//! (with an explicit message) otherwise, so CI without Lean still passes
+//! while local runs get the kernel-checked verdict.
+
+use metamorphosis_lean::{emit_program, extract_schema, EmitOutcome};
+use ogsql_parser::{ParseOptions, Parser};
+
+fn parse_one(sql: &str) -> ogsql_parser::ast::Statement {
+    let out = Parser::parse_sql_with_options(
+        sql,
+        ParseOptions {
+            preserve_comments: false,
+            mybatis_params: false,
+        },
+    );
+    assert!(out.errors.is_empty(), "parse errors: {:?}", out.errors);
+    assert_eq!(out.statements.len(), 1, "expected exactly one statement");
+    out.statements.into_iter().next().unwrap().statement
+}
+
+fn schema_ddl() -> metamorphosis_lean::LeanSchema {
+    let ddl = "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(100), email VARCHAR(200));\
+               CREATE TABLE products (id INTEGER PRIMARY KEY, price INTEGER, status VARCHAR(20));";
+    let (infos, errors) = Parser::parse_sql(ddl);
+    assert!(errors.is_empty());
+    let stmts: Vec<_> = infos.into_iter().map(|si| si.statement).collect();
+    extract_schema(&stmts)
+}
+
+fn emit_for(orig_sql: &str, rew_sql: &str, rule: &str) -> String {
+    let orig = parse_one(orig_sql);
+    let rew = parse_one(rew_sql);
+    let schema = schema_ddl();
+    match emit_program(&orig, &rew, orig_sql, rew_sql, &schema, Some(rule)) {
+        EmitOutcome::Program(p) => p.source,
+        other => panic!("expected Program, got {other:?}"),
+    }
+}
+
+/// Helper mirroring `emit_for` for outcome-level assertions.
+fn emit_outcome(orig_sql: &str, rew_sql: &str, rule: &str) -> EmitOutcome {
+    let orig = parse_one(orig_sql);
+    let rew = parse_one(rew_sql);
+    let schema = schema_ddl();
+    emit_program(&orig, &rew, orig_sql, rew_sql, &schema, Some(rule))
+}
+
+// ── nvl-to-case ──────────────────────────────────────────────────────────
+
+#[test]
+fn should_emit_nvl_to_case_theorem() {
+    let src = emit_for(
+        "SELECT id, NVL(name, 'unknown') FROM users",
+        "SELECT id, CASE WHEN name IS NULL THEN 'unknown' ELSE name END FROM users",
+        "nvl-to-case",
+    );
+    assert!(src.contains("theorem r_nvl_to_case_equiv"), "{src}");
+    assert!(src.contains("VExpr.nvl"), "{src}");
+    assert!(src.contains("VExpr.caseWhen"), "{src}");
+    assert!(src.contains("eval_nvl_case"), "{src}");
+    assert!(
+        !src.lines().any(|l| l.trim() == "sorry"),
+        "generated module must not contain a sorry tactic:\n{src}"
+    );
+}
+
+#[test]
+fn should_reject_nvl_pair_with_extra_where_change() {
+    let outcome = emit_outcome(
+        "SELECT id, NVL(name, 'x') FROM users WHERE id = 1",
+        "SELECT id, CASE WHEN name IS NULL THEN 'x' ELSE name END FROM users WHERE id = 2",
+        "nvl-to-case",
+    );
+    assert!(
+        matches!(outcome, EmitOutcome::NoProofStrategy { .. }),
+        "{outcome:?}"
+    );
+}
+
+// ── between-to-eq ────────────────────────────────────────────────────────
+
+#[test]
+fn should_emit_between_to_eq_theorem_with_cell_int_premise() {
+    let src = emit_for(
+        "SELECT id, price FROM products WHERE price BETWEEN 100 AND 100",
+        "SELECT id, price FROM products WHERE price = 100",
+        "between-to-eq",
+    );
+    assert!(src.contains("theorem r_between_to_eq_equiv"), "{src}");
+    assert!(src.contains("filter_between_eq"), "{src}");
+    // Schema premise: price (index 1) is INTEGER → CellInt premise emitted.
+    assert!(
+        src.contains("CellInt (r.getD 1 none)"),
+        "expected CellInt premise in:\n{src}"
+    );
+    assert!(src.contains("TableOK db.products 3"), "{src}");
+    assert!(
+        !src.lines().any(|l| l.trim() == "sorry"),
+        "generated module must not contain a sorry tactic:\n{src}"
+    );
+}
+
+#[test]
+fn should_refuse_between_on_varchar_column() {
+    let outcome = emit_outcome(
+        "SELECT id, status FROM products WHERE status BETWEEN 'a' AND 'a'",
+        "SELECT id, status FROM products WHERE status = 'a'",
+        "between-to-eq",
+    );
+    assert!(
+        matches!(outcome, EmitOutcome::NoProofStrategy { .. }),
+        "{outcome:?}"
+    );
+}
+
+// ── eliminate-select-star ────────────────────────────────────────────────
+
+#[test]
+fn should_emit_select_star_theorem() {
+    let src = emit_for(
+        "SELECT * FROM users WHERE id = 1",
+        "SELECT id, name, email FROM users WHERE id = 1",
+        "eliminate-select-star",
+    );
+    assert!(
+        src.contains("theorem r_eliminate_select_star_equiv"),
+        "{src}"
+    );
+    assert!(src.contains("ProjectStar"), "{src}");
+    assert!(src.contains("List.map VExpr.col (List.range 3)"), "{src}");
+    assert!(src.contains("project_cols_id"), "{src}");
+    assert!(src.contains("TableOK db.users 3"), "{src}");
+    assert!(
+        !src.lines().any(|l| l.trim() == "sorry"),
+        "generated module must not contain a sorry tactic:\n{src}"
+    );
+}
+
+// ── Unsupported refusals are precise ─────────────────────────────────────
+
+#[test]
+fn should_refuse_order_by_with_named_reason() {
+    let outcome = emit_outcome(
+        "SELECT id FROM users ORDER BY id",
+        "SELECT id FROM users ORDER BY id",
+        "nvl-to-case",
+    );
+    match outcome {
+        EmitOutcome::Unsupported { reason } => assert!(reason.contains("ORDER BY"), "{reason}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn should_refuse_subquery_with_named_reason() {
+    let outcome = emit_outcome(
+        "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM products)",
+        "SELECT id FROM users LIMIT 1",
+        "nvl-to-case",
+    );
+    assert!(
+        matches!(outcome, EmitOutcome::Unsupported { .. }),
+        "{outcome:?}"
+    );
+}
+
+// ── Full pipeline (requires Lean toolchain) ──────────────────────────────
+
+#[test]
+fn should_prove_all_three_theorems_with_lake() {
+    let lake = find_lake();
+    let Some(_lake) = lake else {
+        eprintln!("SKIP: lake not found — install elan to run the kernel-checked path");
+        return;
+    };
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "nvl-to-case",
+            "SELECT id, NVL(name, 'unknown') FROM users",
+            "SELECT id, CASE WHEN name IS NULL THEN 'unknown' ELSE name END FROM users",
+        ),
+        (
+            "between-to-eq",
+            "SELECT id, price FROM products WHERE price BETWEEN 100 AND 100",
+            "SELECT id, price FROM products WHERE price = 100",
+        ),
+        (
+            "eliminate-select-star",
+            "SELECT * FROM users WHERE id = 1",
+            "SELECT id, name, email FROM users WHERE id = 1",
+        ),
+    ];
+
+    let schema = schema_ddl();
+    for (rule, orig_sql, rew_sql) in cases {
+        let orig = parse_one(orig_sql);
+        let rew = parse_one(rew_sql);
+        let result = metamorphosis_lean::verify_with_lean(
+            &orig,
+            &rew,
+            orig_sql,
+            rew_sql,
+            &schema,
+            Some(rule),
+        );
+        match &result {
+            metamorphosis_lean::LeanVerifyResult::Proven { .. } => {}
+            other => panic!("rule {rule} did not prove: {other:?}\n(orig: {orig_sql})"),
+        }
+    }
+}
+
+fn find_lake() -> Option<std::path::PathBuf> {
+    if metamorphosis_lean::runner::sqlsem_dir().is_err() {
+        return None;
+    }
+    let path_var = std::env::var("PATH").ok().unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("lake");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let elan = std::path::PathBuf::from(home).join(".elan/bin/lake");
+    elan.is_file().then_some(elan)
+}
