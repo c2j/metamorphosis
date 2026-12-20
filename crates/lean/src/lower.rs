@@ -253,14 +253,31 @@ fn lower_core(
         }
         let mut sub_tables: Vec<TableCtx> = Vec::new();
         let other = lower_from(&subquery.from, schema, env, 0, &mut sub_tables)?;
-        let other = lower_targets(&subquery.targets, &mut ctx, other)?;
-        let LRel::Project { targets, .. } = &other else {
-            return Err(unsupported("IN subquery target is not a projection"));
-        };
-        if targets.len() != 1 {
+        if !matches!(other, LRel::Table { .. }) {
+            return Err(unsupported("IN subquery FROM is not a direct table"));
+        }
+        // The inner relation stays the BARE table: `FilterIn` / `FilterNotIn`
+        // read the inner rows by column index, so the subquery's projection is
+        // carried by `kb` alone. A `Project` node inside `other` would (a)
+        // break the `join_project_filterin` / `filternotin_leftjoin_isnull`
+        // rewrite patterns (they instantiate the inner relation directly) and
+        // (b) shrink the row width the `kb` index reads into.
+        //
+        // The subquery target resolves against the SUBQUERY's scope —
+        // resolving it against the outer scope would silently pick a
+        // same-named outer column and mis-index the inner rows.
+        if subquery.targets.len() != 1 {
             return Err(unsupported("IN subquery must select exactly one column"));
         }
-        let LExpr::Col(kb) = targets[0] else {
+        let SelectTarget::Expr(target_e, _alias) = &subquery.targets[0] else {
+            return Err(unsupported("IN subquery target is not a projection"));
+        };
+        let mut sub_ctx = LowerCtx {
+            schema,
+            tables: sub_tables,
+            rule,
+        };
+        let LExpr::Col(kb) = lower_vexpr(target_e, &mut sub_ctx)? else {
             return Err(unsupported("IN subquery target is not a bare column"));
         };
         let rel = match negated {

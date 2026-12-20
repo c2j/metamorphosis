@@ -71,6 +71,9 @@ const _UNUSED_ORDERS_NULLABLE_KEY: &str =
     "CREATE TABLE orders (id INTEGER, user_id INTEGER, amount INTEGER);";
 pub const ORDERS_USERS: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL); CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(100));";
 pub const ORDERS_USERS_NULLABLE: &str = "CREATE TABLE orders (id INTEGER, user_id INTEGER, amount INTEGER); CREATE TABLE users (id INTEGER, name VARCHAR(100));";
+/// Outer keys nullable, inner key NOT NULL — isolates the outer-null refusal
+/// (the combined-nullable schema always trips the inner-key check first).
+pub const ORDERS_NULLABLE_USERS_STRICT: &str = "CREATE TABLE orders (id INTEGER, user_id INTEGER, amount INTEGER); CREATE TABLE users (id INTEGER NOT NULL, name VARCHAR(100));";
 
 pub fn cases() -> Vec<CaseDef> {
     let mut v: Vec<CaseDef> = Vec::new();
@@ -496,10 +499,17 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
         Expected::NoProofStrategy("NOT NULL premise missing: the inner key column is nullable"));
-    push!("nja_neg_nullable_outer", "not-in-to-anti-join", ORDERS_USERS_NULLABLE,
+    push!("nja_neg_nullable_inner_and_outer", "not-in-to-anti-join", ORDERS_USERS_NULLABLE,
         "SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
         Expected::NoProofStrategy("NOT NULL premise missing: the inner key column is nullable"));
+    // Isolated outer-null refusal: inner key is NOT NULL (so the inner check
+    // passes) and only the outer key is nullable — LEFT JOIN+IS NULL keeps
+    // NULL-key rows while NOT IN drops them.
+    push!("nja_neg_nullable_outer_only", "not-in-to-anti-join", ORDERS_NULLABLE_USERS_STRICT,
+        "SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users)",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
+        Expected::NoProofStrategy("NOT NULL premise missing: the outer key column is nullable"));
     push!("nja_oos_agg", "not-in-to-anti-join", ORDERS_USERS,
         "SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT amount FROM users GROUP BY amount)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.amount = orders.amount WHERE users.amount IS NULL",

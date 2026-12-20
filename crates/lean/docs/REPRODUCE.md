@@ -69,12 +69,15 @@ EOF
 cd crates/lean/sqlsem
 cat > /tmp/CheckAxioms.lean << 'EOF'
 import Sqlsem
+open Sqlsem
 #print axioms join_project_filterin
 #print axioms filternotin_leftjoin_isnull
 #print axioms filter_or_union
 EOF
 lake env lean /tmp/CheckAxioms.lean
 # 预期输出: 每条定理只依赖 'Propositional'（无 sorryAx）
+# 注意：`open Sqlsem` 必须保留——定理名在 Sqlsem 命名空间内，缺 open 会报
+# unknown constant；若根模块尚未 lake build，先跑一次 lake build Sqlsem。
 ```
 
 ### ② 标准路径：一键 repro.sh
@@ -88,19 +91,32 @@ bash scripts/repro.sh --skip-bench
 1. 环境自检（elan/lake/cargo 存在性、Lean 版本）
 2. 环境版本信息采集（写入 ENV-INFO.md）
 3. `lake build Sqlsem`（语义库编译）
-4. `cargo test -p metamorphosis-lean`（115 案例矩阵 + 内核校验 + 自动再生 case-matrix.md）
+4. `cargo test -p metamorphosis-lean --test case_matrix --test theorems --test corpus -- --nocapture`
+   （116 案例矩阵逐案例期望断言 + 内核校验 + theorems + corpus 发射率打印；自动再生 case-matrix.md。
+   **`--skip-bench` 在此真正跳过基准**——benchmark target 不在该命令的目标集里）
 5. 全树 grep 无 sorry/axiom
-6. case-matrix.md 一致性检查（再生 diff 为空）
-7. PASS/FAIL 汇总
+6. case-matrix.md 与提交版一致性检查（git diff 比对，不重跑测试）
+7. PASS/FAIL 汇总——**逐案例核对期望结果**：每行格式「期望 → 实际」，任何 FAILED 行
+   （内核失败）或期望/实际类型错配行都会使脚本 FAIL，而非被总数掩盖；头部 Proven 计数
+   必须与正文行自洽
+8. （仅不带 `--skip-bench` 时）`cargo test -p metamorphosis-lean --test benchmark`——
+   三引擎基准，单独 target 显式运行（约 7 分钟，逐案例跑 QED/VeriEQL/Lean），再生
+   engine-comparison.md
+9. 结尾打印全程真实耗时
+
+**实测耗时参考**（Apple Silicon, 12-core, Mathlib 缓存命中）：
+- `--skip-bench`：约 5-6 分钟（case matrix 47 条内核校验 ~3.5s/条 占大头）；
+- 全量（含基准）：约 12-15 分钟。脚本末尾打印本次实际耗时。
 
 **预期输出末尾**：
 ```
-  ✓ 案例总数 = 115 (≥ 100)
-  ✓ cargo test 通过: N 组
-  ✓ Lean Equivalent = N (≥ 20)
+  ✓ 案例总数 = 116 (≥ 100)
+  ✓ 逐案例核对：116 行判定均与期望一致（含 FAILED 必失败的强制），0 条 FAILED
+  ✓ Proven 计数自洽：头部 = 正文 = 47 (≥ 40)
+  ✓ cargo test 通过: 3 组（case matrix 逐案例断言含内核校验失败必红）
   ✓ 全树 grep 0 hits（无 sorry/axiom）
-  ✓ case-matrix.md 存在
-  ** PASS — 复现结果与报告一致 **
+  全程真实耗时: NNNs
+  ** PASS — 复现结果与报告一致（含逐案例期望核对） **
 ```
 
 ### ③ 完整路径：三引擎基准复测
@@ -114,10 +130,13 @@ bash scripts/repro.sh        # 不加 --skip-bench，含 QED/VeriEQL
 
 **预期输出**：
 - 汇总表 3 行（QED/VeriEQL/Lean），含平均/中位/P95 耗时；
-- 逐案例表 ~118 行（115 case-matrix + 15 regress，部分可能 N/A）；
-- QED 在 NVL/COALESCE/DECODE/MOD 四族正案例上全部 refuted（假反例——见下文已知边界）；
+- 逐案例表 116 行（101 case-matrix + 15 regress）；
+- QED 在 NVL/COALESCE/DECODE/MOD/concat 五族正案例上全部 refuted（假反例——这是 QED
+  **已文档化**的 uninterpreted-function 建模边界的实证量化，非新发现；假反例率按多口径
+  实算见 engine-comparison.md §4.1）；
 - VeriEQL 在 UNION 上给出 proven 但 IN 子查询给出 unknown；
-- Lean 的 Equivalent 数与 case_matrix 的 Proven 数一致（±基准环境差异）。
+- Lean 列的 Equivalent 数与 case_matrix 的 Proven 数一致（47 正案例内核全过）；
+  definitional-rfl 类规则的行带 `(definitional rfl)` 限定，引用时不可当作实质语义等价。
 
 ## 已知边界与口径
 
@@ -125,17 +144,18 @@ bash scripts/repro.sh        # 不加 --skip-bench，含 QED/VeriEQL
 |---|---|
 | SQL 语义范围 | 仅 set 语义 SPJ+UNION（无聚合/ORDER BY/LIMIT/窗口函数） |
 | NULL 语义 | SQL 三值逻辑（`Option Bool`），非 openGauss 特有行为 |
-| QED 假反例 | QED 编码器将 NVL/COALESCE/DECODE/MOD 编码为 uninterpreted function → 67% 假反例率。详见 engine-comparison.md §3.1 |
-| Lean Unproven | 部分新规则的 Lean tactic 在基准上下文中可能显示 Unproven（lake env lean 环境差异）；case_matrix 独立验证全部通过 |
-| corpus 行 | tests/regress/cases 的端到端配对，验证发射+内核校验管道，非独立判定 |
+| QED 假反例 | QED 编码器将 NVL/COALESCE/DECODE/MOD 等函数编码为 uninterpreted constant（**QED crate 文档已载明的建模边界**），本次工作对该边界做了首次系统性实证量化；假反例率按 §4.1 多口径实算（分子/分母显式），不使用单一百分比 |
+| 证明深度 | 11 条可证规则分三级：实质语义定理 6 / 定义展开引理 2 / 定义性 rfl 3（详见 README 分级表与 case-matrix.md 头部标注） |
+| corpus 行 | tests/regress/cases 的端到端 orig/rew 配对：每对发射并记录结构化判定（Program / 具名拒绝），测试断言每对都跑通且判定被记录 |
 | Int.emod | Lean 的 Int.emod 是欧几里得余数（非负），与 openGauss 截断余数在负数上有偏差；MOD 仅用于零除数守卫 |
 
 ## 版本固化
 
-当前工作**未提交**（主检出纪律）。第三方复现应以 commit hash 为准：
+第三方复现应以 commit hash 为准：
 
-- `collect-versions.sh` 自动 `git rev-parse` 写入 ENV-INFO.md；
-- 未提交时显示 `dirty` + diffstat，复现者需注意本检出可能包含额外改动；
+- `collect-versions.sh` 自动 `git rev-parse` 写入 ENV-INFO.md（该文件已入库，随每次
+  再生更新提交）；
+- 检出含未提交改动时显示 `dirty` + diffstat，复现者需注意本检出可能包含额外改动；
 - 提交后 ENV-INFO 中的 commit hash 即为复现基准。
 
 ### 工具链版本

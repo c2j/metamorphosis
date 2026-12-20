@@ -206,19 +206,7 @@ impl LRel {
                 format!("(Filter {} {})", pred.emit(), input.emit())
             }
             LRel::Project { targets, input } => {
-                let ts = if let Some(n) = self.full_range_targets() {
-                    format!("(List.map VExpr.col (List.range {n}))")
-                } else {
-                    format!(
-                        "[{}]",
-                        targets
-                            .iter()
-                            .map(|t| t.emit())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                format!("(Project {ts} {})", input.emit())
+                format!("(Project {} {})", emit_targets(targets), input.emit())
             }
             LRel::ProjectStar { input } => format!("(ProjectStar {})", input.emit()),
             LRel::Join { cond, left, right } => {
@@ -259,24 +247,29 @@ impl LRel {
             }
         }
     }
+}
 
-    /// A projection whose target list is exactly the full schema-order column
-    /// list `0..n` is emitted in the compact `List.map VExpr.col (List.range n)`
-    /// form — the shape the `project_cols_id` / `pointwise_cols_id_range`
-    /// lemmas in `Sqlsem.Lemmas` are stated for. Returns `Some(n)` when this
-    /// node qualifies.
-    fn full_range_targets(&self) -> Option<usize> {
-        let LRel::Project { targets, .. } = self else {
-            return None;
-        };
-        if targets.is_empty() {
-            return None;
-        }
-        for (i, t) in targets.iter().enumerate() {
-            if t != &LExpr::Col(i) {
-                return None;
-            }
-        }
-        Some(targets.len())
+/// Whether `ts` is the identity list `col 0 .. col (len-1)` — the shape
+/// emitted in the compact `List.map VExpr.col (List.range n)` form (the form
+/// the sqlsem rewrite lemmas are stated in; see [`emit_targets`]).
+fn is_full_range(ts: &[LExpr]) -> bool {
+    !ts.is_empty() && ts.iter().enumerate().all(|(i, t)| t == &LExpr::Col(i))
+}
+
+/// Emit a projection target list exactly as [`LRel::emit`] renders a
+/// `Project` node's targets: identity lists go out in the compact
+/// `List.map VExpr.col (List.range n)` form (what `join_project_filterin`,
+/// `filternotin_leftjoin_isnull` and `pointwise_cols_id_range` hard-code),
+/// everything else as an explicit list. Proof tactics that spell a target
+/// list MUST route through this helper — a tactic whose list spelling differs
+/// syntactically from the goal makes `rw` fail with "pattern not found" even
+/// though the two forms are definitionally equal.
+pub fn emit_targets(ts: &[LExpr]) -> String {
+    if is_full_range(ts) {
+        return format!("(List.map VExpr.col (List.range {}))", ts.len());
     }
+    format!(
+        "[{}]",
+        ts.iter().map(|t| t.emit()).collect::<Vec<_>>().join(", ")
+    )
 }

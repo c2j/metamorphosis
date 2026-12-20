@@ -1,8 +1,4 @@
-# Auto-generated environment info (machine-specific)
-ENV-INFO.md
-docs/ENV-INFO.md
-
-# Lake build artifacts  
+# Lake build artifacts
 sqlsem/.lake/
 sqlsem/Generated/
 sqlsem/lake-manifest.json

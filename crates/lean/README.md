@@ -13,7 +13,7 @@
 - **一键复现**：`bash crates/lean/scripts/repro.sh`（加 `--skip-bench` 跳过三引擎基准，只验 Lean）
 - **环境清单**：`bash crates/lean/scripts/collect-versions.sh`（写入 ENV-INFO.md）
 - **复现指南**：[docs/REPRODUCE.md](docs/REPRODUCE.md) — 前置条件、三条验证路径、预期输出、已知边界
-- **案例矩阵**：[docs/case-matrix.md](docs/case-matrix.md) — 115 条案例（Proven 47 / Refused 53 / Corpus 15），由测试自动生成
+- **案例矩阵**：[docs/case-matrix.md](docs/case-matrix.md) — 116 条案例（Proven 47 / Refused 54 / Corpus 15），由测试自动生成
 - **三引擎对比**：[docs/engine-comparison.md](docs/engine-comparison.md) — QED / VeriEQL / Lean 性能基准与分歧分析
 - **新增规则**：[docs/add-rule-theorem.md](docs/add-rule-theorem.md) — 非 Lean 工程师操作手册
 
@@ -31,8 +31,8 @@ crates/lean/
 ├── sqlsem/                 # Lean 4 语义库（独立 lake 项目，钉 Mathlib）
 │   ├── Sqlsem/Basic.lean   #   TypedRelation / Option 列 / 3VL / SPJ 算子 / 表达式语义
 │   └── Sqlsem/Lemmas.lean  #   3VL 律、投影恒等、between≡eq、NVL≡CASE、filter-join 交换
-├── docs/add-rule-theorem.md  # 新增第四条规则定理的操作手册（非 Lean 工程师可照做）
-└── tests/                  #   三定理发射断言 + lake 全链路 + 语料发射成功率
+├── docs/add-rule-theorem.md  # 新增规则定理的操作手册（非 Lean 工程师可照做）
+└── tests/                  #   116 案例矩阵（逐案例期望断言+内核校验）+ 定理发射断言 + 语料发射成功率 + 三引擎基准
 ```
 
 ## 用法
@@ -40,12 +40,35 @@ crates/lean/
 ```bash
 # 三引擎之一（与前两个引擎同样的两个 SQL 文件 + schema）
 metamorphosis verify orig.sql rew.sql --engine lean --rule between-to-eq --sql-dir schema/
-# 结果：✓ Equivalent（内核校验，毫秒级——证明是离线一次性的）
+# 结果：✓ Equivalent（内核校验；端到端 ~1-2s/条，主开销是 lake env lean 进程启动，
+#      非内核校验本身——内核校验 <100ms）
 #      ? Unproven（定理被内核拒绝：语义缺口或前提缺失）
 #      × Unsupported（SPJ 面外）/ × NoProofStrategy（该规则暂无证明策略）
 ```
 
-可证规则（`--rule` 取值）：`nvl-to-case`、`between-to-eq`、`eliminate-select-star`。
+## 可证规则与证明深度（诚实分级）
+
+11 条可证规则（`--rule` 取值）按**证明深度**分三级——内核全部通过（47/47 正案例），
+但定理的语义内容不同，引用时不可混为一谈：
+
+| 规则 | 证明性质 | 定理内容 |
+|---|---|---|
+| `between-to-eq` | 实质语义定理 | 退化 BETWEEN ≡ 等值（3VL 情形分裂，`between_eq_eval`） |
+| `nvl-to-case` | 实质语义定理 | NVL(a,t) ≡ CASE WHEN a IS NULL THEN t ELSE a（3VL，`eval_nvl_case`） |
+| `eliminate-select-star` | 实质语义定理 | 全列投影 ≡ 恒等投影（逐行点wise，`project_cols_id`） |
+| `or-to-union-all` | 实质语义定理 | set 语义下 OR 过滤 ≡ 两分支并（`filter_or_union` + `project_union`） |
+| `in-to-join` | 实质语义定理 | IN 半连接 ≡ 投影 INNER JOIN（`join_project_filterin`） |
+| `not-in-to-anti-join` | 实质语义定理 | NOT IN ≡ LEFT JOIN+IS NULL，**双侧 NOT NULL 前提定理化**（`filternotin_leftjoin_isnull`） |
+| `concat-align` | 定义展开引理 | `‖`(A-mode) ≡ `concat`(DuckDB)，引理仅展开表达式求值器（`concatA_concatDd_eval`；DuckDB 行为本身是 spinduck 实证的 documented axiom） |
+| `mod-zero-guard` | 定义展开引理 | MOD(n,0) ≡ n，引理仅展开求值器（`modA_zero_eval`） |
+| `union-to-union-all` | 定义性 rfl | 两侧降译为同一 `Union` IR 项，证明为 `rfl`——等价性由降译规则编码，对「openGauss 语义是否等价」证明力为零（bag 差异在模型外） |
+| `nvl-to-coalesce` | 定义性 rfl | 2-arg COALESCE 与 NVL 降译同项，`rfl` |
+| `decode-to-case` | 定义性 rfl | DECODE 与简单 CASE 降译同项，`rfl`（NULL=NULL 匹配、隐式转换恰在模型片段外） |
+
+三条 rfl 规则与两条展开引理在模型片段内无法做成实质定理：DECODE/CASE 与
+UNION/UNION ALL 真正 diverge 的特征（NULL 模式匹配、隐式类型转换、bag 多重性）
+都恰好在本薄片之外——如实标注，不虚报。逐案例实际判定见
+[docs/case-matrix.md](docs/case-matrix.md)（由测试生成，头部计数为内核实际结果）。
 
 ## 语义模型（sqlsem，set 语义薄片）
 

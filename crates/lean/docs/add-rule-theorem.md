@@ -29,7 +29,7 @@ theorem r_<rule>_equiv : ∀ (db : Env0), <schema 前提> → qo db = qr db := b
 ## 1. 环境准备（一次性）
 
 ```bash
-# Lean 工具链（钉版本：sqlsem/lean-toolchain 当前为 leanprover/lean4:v4.37.0）
+# Lean 工具链（钉版本：sqlsem/lean-toolchain 当前为 leanprover/lean4:v4.37.1）
 curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
 export PATH="$HOME/.elan/bin:$PATH"     # 建议写进 shell rc
 
@@ -39,24 +39,35 @@ lake build Sqlsem          # 第一次较慢；Mathlib 缓存来自 lake exe cac
 ```
 
 版本钉死位置（升级需同步改三处）：`sqlsem/lean-toolchain`、
-`sqlsem/lakefile.lean` 的 `require mathlib ... @ "v4.37.0"`、以及首次
+`sqlsem/lakefile.lean` 的 `require mathlib ... @ "v4.37.1"`、以及首次
 `lake update` 生成的 `lake-manifest.json`。
 
-## 2. 现有三条定理（照抄的模板）
+## 2. 现有 11 条规则定理（照抄的模板）
 
-| 规则 | 语义内容 | sqlsem 引理 | 策略函数 |
-|---|---|---|---|
-| `nvl-to-case` | `NVL(a,t)` ≡ `CASE WHEN a IS NULL THEN t ELSE a`（3VL case split） | `eval_nvl_case` | `program.rs::strategy_nvl` |
-| `between-to-eq` | `col BETWEEN v AND v` ≡ `col = v`（前提：列是 INTEGER） | `between_eq_eval` + `filter_between_eq` | `program.rs::strategy_between` |
-| `eliminate-select-star` | 全列展开 ≡ 恒等投影（前提：`TableOK`） | `project_cols_id` + `pointwise_cols_id_range` | `program.rs::strategy_star` |
+按证明深度分三级（引用时不可混为一谈，详见 README 分级表）：
+
+| 规则 | 证明深度 | 语义内容 | sqlsem 引理 | 策略函数 |
+|---|---|---|---|---|
+| `nvl-to-case` | 实质 | `NVL(a,t)` ≡ `CASE WHEN a IS NULL THEN t ELSE a`（3VL case split） | `eval_nvl_case` | `program.rs::strategy_nvl` |
+| `between-to-eq` | 实质 | `col BETWEEN v AND v` ≡ `col = v`（前提：列是 INTEGER） | `between_eq_eval` + `filter_between_eq` | `program.rs::strategy_between` |
+| `eliminate-select-star` | 实质 | 全列展开 ≡ 恒等投影（前提：`TableOK`） | `project_cols_id` + `pointwise_cols_id_range` | `program.rs::strategy_star` |
+| `or-to-union-all` | 实质 | set 语义下 `WHERE c1 OR c2` ≡ 两分支 UNION（`filter_or_union` + `project_union`） | | `program.rs::strategy_or_union` |
+| `in-to-join` | 实质 | IN 半连接 ≡ 投影 INNER JOIN（`join_project_filterin`） | | `program.rs::strategy_in_join` |
+| `not-in-to-anti-join` | 实质 | NOT IN ≡ LEFT JOIN+IS NULL，双侧 NOT NULL 前提定理化（`filternotin_leftjoin_isnull`） | | `program.rs::strategy_notin_join` |
+| `concat-align` | 展开引理 | `‖`(A-mode) ≡ `concat`(DuckDB)——引理仅展开求值器；DuckDB 行为是 spinduck 实证的 documented axiom | `concatA_concatDd_eval` | `program.rs::strategy_concat` |
+| `mod-zero-guard` | 展开引理 | `MOD(n,0)` ≡ `n`——引理仅展开求值器 | `modA_zero_eval` | `program.rs::strategy_mod_zero` |
+| `union-to-union-all` | 定义性 rfl | 两侧降译同项（bag 差异在模型外） | — | `program.rs::strategy_union_all` |
+| `nvl-to-coalesce` | 定义性 rfl | 2-arg COALESCE 与 NVL 降译同项 | — | `program.rs::strategy_nvl_coalesce` |
+| `decode-to-case` | 定义性 rfl | DECODE 与简单 CASE 降译同项（NULL 模式、隐式转换在片段外） | — | `program.rs::strategy_decode` |
 
 已有引理清单（`sqlsem/Sqlsem/Lemmas.lean`）：三值逻辑律 `and3_comm` /
 `or3_comm` / `not3_involutive`；投影恒等 `row_map_getD_range` /
 `pointwise_cols_id_range` / `project_cols_id` / `project_congr`；
-过滤-连接交换 `join_filter_left`；桥接 `filter_congr_eq` / `cell_int_col` /
-`evalPred_and_congr`。
+过滤-连接交换 `join_filter_left`；P1 组 `filter_or_union` / `project_union` /
+`join_project_filterin` / `filternotin_leftjoin_isnull`；桥接
+`filter_congr_eq` / `cell_int_col` / `evalPred_and_congr`。
 
-## 3. 五步新增第四条规则定理（以 `or-to-union-all` 的 set 语义版为例）
+## 3. 五步新增下一条规则定理（以 `or-to-union-all` 的 set 语义版为例）
 
 ### 第 1 步：想清楚定理陈述与前提
 

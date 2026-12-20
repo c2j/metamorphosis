@@ -9,7 +9,7 @@
 use ogsql_parser::ast::Statement;
 
 use crate::error::LeanResult;
-use crate::ir::{LDom, LExpr, LPred, LRel};
+use crate::ir::{emit_targets, LDom, LExpr, LPred, LRel};
 use crate::lower::{lower_statement, EnvBuilder};
 use crate::schema::LeanSchema;
 
@@ -88,8 +88,16 @@ pub fn emit_program(
             return EmitOutcome::NoProofStrategy { reason };
         }
     };
-    plan.side0 = l1.emit();
-    plan.side1 = l2.emit();
+    // Strategies that normalize the emitted shape (`in-to-join` /
+    // `not-in-to-anti-join` swap the join-condition operands so the rewritten
+    // side matches the lemma's `eq (col ka) (col (la + kb))` pattern) fill
+    // `side1` themselves; the blanket emission must not overwrite it.
+    if plan.side0.is_empty() {
+        plan.side0 = l1.emit();
+    }
+    if plan.side1.is_empty() {
+        plan.side1 = l2.emit();
+    }
 
     let source = assemble(&env, orig_sql, rew_sql, rule, &plan);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -174,7 +182,10 @@ fn filter_emit(f: &Option<LPred>, input_emit: String) -> String {
 }
 
 fn emit_list(ts: &[LExpr]) -> String {
-    ts.iter().map(|t| t.emit()).collect::<Vec<_>>().join(", ")
+    // Routed through `ir::emit_targets` so a tactic's list spelling always
+    // matches the goal's `Project` rendering syntactically (compact form for
+    // identity lists — see the doc there).
+    emit_targets(ts)
 }
 
 // ── Strategy: nvl-to-case ────────────────────────────────────────────────
@@ -233,7 +244,7 @@ fn strategy_nvl(l1: &LRel, l2: &LRel, env: &EnvBuilder) -> Result<ProofPlan, Str
             format!("intro db {}", intro_pattern_names(env)),
             "simp only [qo, qr]".to_string(),
             format!(
-                "rw [project_congr [{}] [{}] {} rfl (fun r _ => by simp [List.map_cons, List.map_nil, eval_nvl_case])]",
+                "rw [project_congr {} {} {} rfl (fun r _ => by simp [List.map_cons, List.map_nil, List.range_succ, eval_nvl_case])]",
                 emit_list(&t1),
                 emit_list(&t2),
                 filter_emit(&f1, b1.emit()),
@@ -404,7 +415,7 @@ fn strategy_star(l1: &LRel, l2: &LRel, env: &EnvBuilder) -> Result<ProofPlan, St
                     "have hfun : ∀ r ∈ {input_lean}.rows, (List.map VExpr.col (List.range {n})).map (fun e => evalVe e r) = r := by"
                 ),
                 "  intro r hr".to_string(),
-                "  have hr' : r ∈ db.users.rows := (Finset.mem_filter.mp hr).1".to_string(),
+                format!("  have hr' : r ∈ db.{field}.rows := (Finset.mem_filter.mp hr).1"),
                 format!("  exact pointwise_cols_id_range {n} r (hlen r hr')"),
             ],
         )
@@ -444,10 +455,55 @@ fn strategy_star(l1: &LRel, l2: &LRel, env: &EnvBuilder) -> Result<ProofPlan, St
     })
 }
 
+/// Swap the operands of the top-level `Pred.eq` inside a Join/LeftJoin,
+/// normalizing the condition so the outer table's key comes first.
+/// This is semantics-preserving (`Pred.eq` is commutative). Descends through
+/// the `Project` / `Filter` wrappers the rewrites emit around the join
+/// (NOT-IN's rewrite side is `Project → Filter(isNull) → LeftJoin`).
+fn swap_join_cond(rel: &LRel) -> LRel {
+    match rel {
+        LRel::Join { cond, left, right } => {
+            let cond = match cond {
+                LPred::Eq(a, b) => LPred::Eq(b.clone(), a.clone()),
+                other => other.clone(),
+            };
+            LRel::Join {
+                cond,
+                left: left.clone(),
+                right: right.clone(),
+            }
+        }
+        LRel::LeftJoin { cond, left, right } => {
+            let cond = match cond {
+                LPred::Eq(a, b) => LPred::Eq(b.clone(), a.clone()),
+                other => other.clone(),
+            };
+            LRel::LeftJoin {
+                cond,
+                left: left.clone(),
+                right: right.clone(),
+            }
+        }
+        LRel::Project { targets, input } => LRel::Project {
+            targets: targets.clone(),
+            input: Box::new(swap_join_cond(input)),
+        },
+        LRel::Filter { pred, input } => LRel::Filter {
+            pred: pred.clone(),
+            input: Box::new(swap_join_cond(input)),
+        },
+        other => other.clone(),
+    }
+}
+
 // ── P1 strategies (research report §10; sqlsem/Lemmas.lean P1 block) ────
 
 /// `WHERE c1 OR c2` → the two-branch UNION ALL rewrite, set-semantics equal
-/// via `filter_or_union` + `project_union`.
+/// via `filter_or_union` + `project_union`. `project_union` is instantiated
+/// by unification (`rw [project_union]`, no explicit target list): the target
+/// list is whatever term appears in the unfolded goal, so the rewrite works
+/// for both target-list emission forms (explicit list or the compact
+/// `List.map VExpr.col (List.range n)` used by `ir.rs` full-range projects).
 fn strategy_or_union(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
     let TopShape::Exprs {
         targets: t1,
@@ -493,7 +549,6 @@ fn strategy_or_union(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
     if pp != **p || qq != **q {
         return Err("or-to-union-all: branch filters do not match the OR operands".to_string());
     }
-    let ts = t1.iter().map(|t| t.emit()).collect::<Vec<_>>().join(", ");
     Ok(ProofPlan {
         theorem_name: "r_or_to_union_all_equiv".to_string(),
         side0: String::new(),
@@ -503,10 +558,9 @@ fn strategy_or_union(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
             "intro db".to_string(),
             "simp only [qo, qr]".to_string(),
             format!(
-                "rw [filter_or_union {} {}, project_union [{ts}] {}]",
+                "rw [filter_or_union {} {}, project_union]",
                 p.emit(),
-                q.emit(),
-                b1.emit()
+                q.emit()
             ),
         ],
     })
@@ -547,6 +601,13 @@ fn strategy_union_all(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
 
 /// `WHERE x IN (SELECT y FROM t)` → `INNER JOIN … ON x = y`, projected back
 /// to the outer columns — set-semantics equality via `join_project_filterin`.
+///
+/// The lemma's rewrite pattern is fixed as
+/// `Join (Pred.eq (col ka) (col (la + kb))) a b` (outer key first). SQL text
+/// may write the operands in either order, so when the emitted condition is
+/// reversed the rewritten side is re-emitted with swapped operands
+/// (`swap_join_cond` — semantics-preserving, `Pred.eq` is commutative);
+/// otherwise `rw` would never match and the proof would fail.
 fn strategy_in_join(l1: &LRel, l2: &LRel, env: &EnvBuilder) -> Result<ProofPlan, String> {
     let (
         TopShape::Exprs {
@@ -608,7 +669,8 @@ fn strategy_in_join(l1: &LRel, l2: &LRel, env: &EnvBuilder) -> Result<ProofPlan,
         return Err("in-to-join: target lists differ".to_string());
     }
     let (la, lb) = table_sizes(env, fa, fr)?;
-    if !((*ka == *ckl && *ckr == la + *kb) || (*ka == *ckr && *ckl == la + *kb)) {
+    let reversed = *ckl == la + *kb && *ckr == *ka;
+    if !((*ka == *ckl && *ckr == la + *kb) || reversed) {
         return Err("in-to-join: IN key and join key differ".to_string());
     }
     for t in [t1, t2] {
@@ -648,10 +710,15 @@ fn strategy_in_join(l1: &LRel, l2: &LRel, env: &EnvBuilder) -> Result<ProofPlan,
             "rw [project_cols_id {ts_lean} (FilterIn {ka} {kb} db.{fa} db.{fr}) hlen hin]"
         ),
     ];
+    let side1 = if reversed {
+        swap_join_cond(l2).emit()
+    } else {
+        l2.emit()
+    };
     Ok(ProofPlan {
         theorem_name: "r_in_to_join_equiv".to_string(),
         side0: String::new(),
-        side1: String::new(),
+        side1,
         premises: table_ok_premises(env),
         tactics,
     })
@@ -660,6 +727,13 @@ fn strategy_in_join(l1: &LRel, l2: &LRel, env: &EnvBuilder) -> Result<ProofPlan,
 /// `WHERE x NOT IN (SELECT y FROM t)` → `LEFT JOIN … WHERE right IS NULL`,
 /// with BOTH NOT NULL premises extracted from the schema. A missing premise
 /// refuses the case (the rewrite is genuinely wrong without them).
+///
+/// Like `strategy_in_join`, the join-condition operand order is normalized to
+/// the lemma's `eq (col ka) (col (la + kb))` via `swap_join_cond`, and the
+/// lemma arguments follow `filternotin_leftjoin_isnull`'s signature exactly:
+/// `hka hkb hac hbc ha hb hnullb hnulla` — the row-length premises go to
+/// `ha`/`hb`, the NOT-NULL premises to `hnullb` (inner key) / `hnulla`
+/// (outer key), in that order.
 fn strategy_notin_join(
     l1: &LRel,
     l2: &LRel,
@@ -735,7 +809,8 @@ fn strategy_notin_join(
         return Err("notin: target lists differ".to_string());
     }
     let (la, lb) = table_sizes(env, fa, fb)?;
-    if !((*ka == *ckl && *ckr2 == la + *kb) || (*ka == *ckr2 && *ckl == la + *kb)) {
+    let reversed = *ckl == la + *kb && *ckr2 == *ka;
+    if !((*ka == *ckl && *ckr2 == la + *kb) || reversed) {
         return Err("notin: keys differ between the NOT IN and the join".to_string());
     }
     if *ckr != la + *kb {
@@ -781,16 +856,31 @@ fn strategy_notin_join(
         );
     }
     let ts_lean = format!("(List.map VExpr.col (List.range {la}))");
+    let side1 = if reversed {
+        swap_join_cond(l2).emit()
+    } else {
+        l2.emit()
+    };
     let tactics = vec![
         "intro db ⟨hok0, hok1, hnb, hna⟩".to_string(),
         "simp only [qo, qr]".to_string(),
         format!(
-            "rw [filternotin_leftjoin_isnull {ka} {kb} {la} {lb} db.{fa} db.{fb} (by decide) (by decide) hok0.1 hok1.1 hnb hna]"
+            "rw [filternotin_leftjoin_isnull {ka} {kb} {la} {lb} db.{fa} db.{fb} (by decide) (by decide) hok0.1 hok1.1 hok0.2 hok1.2 hnb hna]"
+        ),
+        // FilterNotIn's rows are a `dite` (empty when the inner side has a
+        // NULL key, else the anti-join filter). The theorem's own `hnb`
+        // premise rules out that branch — eliminate it with `dite_eq_right`
+        // (the same move the `filternotin_leftjoin_isnull` proof itself makes
+        // via `dif_neg`) so `hr` becomes a plain `Finset.mem_filter`
+        // membership.
+        format!(
+            "have hno : ¬ ∃ br ∈ db.{fb}.rows, br.getD {kb} none = none := by\n    rintro ⟨br, hbr, hb0⟩\n    exact hnb br hbr hb0"
         ),
         format!(
             "have hin : ∀ r ∈ (FilterNotIn {ka} {kb} db.{fa} db.{fb}).rows, {ts_lean}.map (fun e => evalVe e r) = r := by"
         ),
         "  intro r hr".to_string(),
+        "  simp only [FilterNotIn, dite_eq_right hno] at hr".to_string(),
         format!("  have hr2 : r ∈ db.{fa}.rows := (Finset.mem_filter.mp hr).1"),
         format!("  exact pointwise_cols_id_range {la} r (hok0.2 r hr2)"),
         format!(
@@ -807,7 +897,7 @@ fn strategy_notin_join(
     Ok(ProofPlan {
         theorem_name: "r_notin_to_antijoin_equiv".to_string(),
         side0: String::new(),
-        side1: String::new(),
+        side1,
         premises,
         tactics,
     })
@@ -855,8 +945,8 @@ fn strategy_concat(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
     if differing == 0 {
         return Err("concat-align: no ‖ → concat rewrite found in the targets".to_string());
     }
-    let ts1 = t1.iter().map(|t| t.emit()).collect::<Vec<_>>().join(", ");
-    let ts2 = t2.iter().map(|t| t.emit()).collect::<Vec<_>>().join(", ");
+    let ts1 = emit_targets(&t1);
+    let ts2 = emit_targets(&t2);
     Ok(ProofPlan {
         theorem_name: "r_concat_align_equiv".to_string(),
         side0: String::new(),
@@ -866,7 +956,7 @@ fn strategy_concat(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
             "intro db".to_string(),
             "simp only [qo, qr]".to_string(),
             format!(
-                "rw [project_congr [{ts1}] [{ts2}] {} rfl (fun r _ => by simp [List.map_cons, List.map_nil, concatA_concatDd_eval]))",
+                "rw [project_congr {ts1} {ts2} {} rfl (fun r _ => by simp [List.map_cons, List.map_nil, List.range_succ, concatA_concatDd_eval])]",
                 b1.emit()
             ),
         ],
@@ -915,8 +1005,8 @@ fn strategy_mod_zero(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
     if differing == 0 {
         return Err("mod-zero-guard: no MOD(n, 0) → n rewrite found".to_string());
     }
-    let ts1 = t1.iter().map(|t| t.emit()).collect::<Vec<_>>().join(", ");
-    let ts2 = t2.iter().map(|t| t.emit()).collect::<Vec<_>>().join(", ");
+    let ts1 = emit_targets(&t1);
+    let ts2 = emit_targets(&t2);
     Ok(ProofPlan {
         theorem_name: "r_mod_zero_guard_equiv".to_string(),
         side0: String::new(),
@@ -926,7 +1016,7 @@ fn strategy_mod_zero(l1: &LRel, l2: &LRel) -> Result<ProofPlan, String> {
             "intro db".to_string(),
             "simp only [qo, qr]".to_string(),
             format!(
-                "rw [project_congr [{ts1}] [{ts2}] {} rfl (fun r _ => by simp [List.map_cons, List.map_nil, modA_zero_eval]))",
+                "rw [project_congr {ts1} {ts2} {} rfl (fun r _ => by simp [List.map_cons, List.map_nil, List.range_succ, modA_zero_eval])]",
                 b1.emit()
             ),
         ],

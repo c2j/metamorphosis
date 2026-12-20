@@ -248,7 +248,8 @@ fn run_lake_capture(
 }
 
 fn excerpt(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
+    let plain = strip_ansi(stderr);
+    let lines: Vec<&str> = plain
         .lines()
         .filter(|l| {
             l.contains("error")
@@ -258,10 +259,40 @@ fn excerpt(stderr: &str) -> String {
         })
         .take(8)
         .collect();
-    if lines.is_empty() {
-        let s: String = stderr.chars().take(400).collect();
-        s
+    let joined = lines.join(" | ");
+    if joined.is_empty() {
+        // Parse errors and other diagnostics may not carry the keywords
+        // above; fall back to the raw tail so the artifact still names the
+        // failing tactic (an empty excerpt loses the diagnosis entirely).
+        let tail: String = plain
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        tail.trim().to_string()
     } else {
-        lines.join(" | ")
+        joined
     }
+}
+
+/// Remove ANSI escape sequences (Lean colorizes diagnostics; the codes would
+/// pollute the recorded excerpt).
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for e in chars.by_ref() {
+                if e.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
