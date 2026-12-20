@@ -666,6 +666,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "metamorphosis-core",
+ "metamorphosis-lean",
  "metamorphosis-mcp",
  "metamorphosis-qed",
  "metamorphosis-rules",
@@ -689,6 +690,22 @@ dependencies = [
  "thiserror",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "metamorphosis-lean"
+version = "0.1.0"
+dependencies = [
+ "metamorphosis-core",
+ "metamorphosis-qed",
+ "metamorphosis-rules",
+ "metamorphosis-verieql",
+ "ogsql-parser",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

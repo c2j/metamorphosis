@@ -1,15 +1,18 @@
-//! `verify` subcommand — uses embedded Z3 SMT solver to prove semantic
-//! equivalence between two SQL queries.
+//! `verify` subcommand — proves semantic equivalence between two SQL queries.
 //!
-//! Supports two verification engines:
-//! - **qed** (default): metamorphosis-qed prover with rich schema constraints
+//! Supports three verification engines:
+//! - **qed** (default): metamorphosis-qed prover with embedded Z3
 //! - **verieql**: bounded equivalence verification (OOPSLA 2024 algorithm)
+//! - **lean**: ogsql2lean — emits a Lean 4 equivalence theorem against the
+//!   `sqlsem` semantic library and kernel-checks it with `lake env lean`
+//!   (zero Z3 dependency; requires `--rule` with a provable rule id)
 //!
 //! Requires DDL schema (via `--sql-dir` or `--schema` JSON).
 
 use std::path::{Path, PathBuf};
 
 use metamorphosis_core::extractor::collect_sql_files;
+use metamorphosis_lean::LeanVerifyResult;
 use metamorphosis_qed::prover::ProverConfig;
 use metamorphosis_qed::schema::{extract_rich_schema, RichSchema};
 use metamorphosis_qed::verify::{verify_rewrite, VerificationResult};
@@ -23,9 +26,10 @@ use serde::Deserialize;
 pub enum Engine {
     Qed,
     Verieql,
+    Lean,
 }
 
-/// Options shared by both verification engines.
+/// Options shared by all verification engines.
 pub struct VerifyOptions<'a> {
     /// Output format: `"text"` or `"json"`.
     pub output: &'a str,
@@ -33,6 +37,8 @@ pub struct VerifyOptions<'a> {
     pub bound: usize,
     /// Exit with status 2 when the result is inconclusive (Unknown/Timeout).
     pub fail_on_inconclusive: bool,
+    /// Rule id selecting the Lean proof strategy (`--rule`).
+    pub rule: Option<&'a str>,
 }
 
 /// A table's schema entry in JSON — supports both legacy and new formats.
@@ -103,6 +109,15 @@ pub fn run_verify(
         Engine::Verieql => {
             run_verify_verieql(&original_sql, &rewritten_sql, schema_path, sql_dir, &opts)
         }
+        Engine::Lean => run_verify_lean(
+            &original_sql,
+            &original,
+            &rewritten_sql,
+            &rewritten,
+            schema_path,
+            sql_dir,
+            &opts,
+        ),
     }
 }
 
@@ -158,6 +173,168 @@ fn exit_with_qed_code(result: &VerificationResult, fail_on_inconclusive: bool) -
         _ => 0,
     };
     std::process::exit(code);
+}
+
+// ── Lean engine (ogsql2lean — third engine, kernel-checked) ─────────────
+
+/// Run the Lean engine: build a `LeanSchema` from the DDL, emit the theorem
+/// module, and kernel-check it with `lake env lean`.
+///
+/// Exit-code contract: `0` = proven (kernel-checked); `1` = Unproven (the
+/// theorem was rejected — a real semantics gap or missing premise) or
+/// toolchain failure; `2` = Unsupported (outside the verified SPJ slice) or
+/// no proof strategy for the rule. Text/JSON output mirrors the QED engine.
+fn run_verify_lean(
+    original_sql: &str,
+    original_path: &Path,
+    rewritten_sql: &str,
+    rewritten_path: &Path,
+    schema_path: Option<PathBuf>,
+    sql_dir: Option<PathBuf>,
+    opts: &VerifyOptions<'_>,
+) {
+    let schema = load_lean_schema(schema_path, sql_dir);
+    let orig_stmt = parse_single_query(original_sql, original_path);
+    let rew_stmt = parse_single_query(rewritten_sql, rewritten_path);
+
+    let result = metamorphosis_lean::verify_with_lean(
+        &orig_stmt,
+        &rew_stmt,
+        original_sql,
+        rewritten_sql,
+        &schema,
+        opts.rule,
+    );
+
+    match opts.output {
+        "json" => print_lean_json(&result),
+        _ => print_lean_text(&result),
+    }
+
+    let code = match &result {
+        LeanVerifyResult::Proven { .. } => 0,
+        LeanVerifyResult::Unproven { .. } | LeanVerifyResult::ToolchainError { .. } => 1,
+        _ => 2,
+    };
+    std::process::exit(code);
+}
+
+/// Build an ordered [`metamorphosis_lean::LeanSchema`] from a JSON schema
+/// file or a directory of DDL `.sql` files.
+fn load_lean_schema(
+    schema_path: Option<PathBuf>,
+    sql_dir: Option<PathBuf>,
+) -> metamorphosis_lean::LeanSchema {
+    match (schema_path, sql_dir) {
+        (Some(p), None) => {
+            let ddl = read_file(&p);
+            extract_lean_schema_from_ddl(&ddl)
+        }
+        (None, Some(dir)) => {
+            let files = match collect_sql_files(&dir) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!(
+                        "Error: cannot scan schema directory '{}': {}",
+                        dir.display(),
+                        e
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let mut all_ddl = String::new();
+            for path in &files {
+                all_ddl.push_str(&read_sql_file(path));
+                all_ddl.push('\n');
+            }
+            extract_lean_schema_from_ddl(&all_ddl)
+        }
+        _ => {
+            eprintln!("Error: --schema or --sql-dir is required for verify");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn extract_lean_schema_from_ddl(ddl: &str) -> metamorphosis_lean::LeanSchema {
+    let (stmt_infos, _errors) = Parser::parse_sql(ddl);
+    let stmts: Vec<Statement> = stmt_infos.into_iter().map(|si| si.statement).collect();
+    metamorphosis_lean::extract_schema(&stmts)
+}
+
+fn print_lean_text(result: &LeanVerifyResult) {
+    match result {
+        LeanVerifyResult::Proven {
+            elapsed_ms,
+            artifact,
+        } => {
+            println!("✓ Equivalent (Lean kernel-checked in {elapsed_ms}ms)");
+            println!("  Theorem: {}", artifact.display());
+        }
+        LeanVerifyResult::Unproven { reason, artifact } => {
+            println!("? Unproven (theorem rejected — unprovable or premise missing)");
+            println!("  {reason}");
+            println!("  Module: {}", artifact.display());
+        }
+        LeanVerifyResult::Unsupported { reason } => {
+            println!("× Unsupported (outside verified slice): {reason}");
+        }
+        LeanVerifyResult::NoProofStrategy { reason } => {
+            println!("× No proof strategy: {reason}");
+            println!(
+                "× No proof strategy for this rule — provable rules: {:?}",
+                metamorphosis_lean::PROVABLE_RULES
+            );
+        }
+        LeanVerifyResult::ToolchainError { message } => {
+            println!("× Lean toolchain error: {message}");
+        }
+    }
+}
+
+fn print_lean_json(result: &LeanVerifyResult) {
+    let (outcome, extra): (&str, serde_json::Value) = match result {
+        LeanVerifyResult::Proven {
+            elapsed_ms,
+            artifact,
+        } => (
+            "Equivalent",
+            serde_json::json!({
+                "elapsed_ms": elapsed_ms,
+                "theorem": artifact.display().to_string(),
+            }),
+        ),
+        LeanVerifyResult::Unproven { reason, artifact } => (
+            "Unproven",
+            serde_json::json!({
+                "reason": reason,
+                "theorem": artifact.display().to_string(),
+            }),
+        ),
+        LeanVerifyResult::Unsupported { reason } => {
+            ("Unsupported", serde_json::json!({ "reason": reason }))
+        }
+        LeanVerifyResult::NoProofStrategy { reason } => (
+            "NoProofStrategy",
+            serde_json::json!({ "reason": reason, "provable_rules": metamorphosis_lean::PROVABLE_RULES }),
+        ),
+        LeanVerifyResult::ToolchainError { message } => {
+            ("ToolchainError", serde_json::json!({ "reason": message }))
+        }
+    };
+    let mut obj = serde_json::json!({
+        "result": outcome,
+        "engine": "lean",
+    });
+    if let Some(fields) = extra.as_object() {
+        for (k, v) in fields {
+            obj[k] = v.clone();
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&obj).expect("JSON serialization failed")
+    );
 }
 
 // ── VeriEQL engine ──────────────────────────────────────────────────────

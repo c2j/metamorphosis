@@ -47,6 +47,9 @@ enum VerifyEngine {
     #[default]
     Qed,
     Verieql,
+    /// ogsql2lean — emit a Lean 4 equivalence theorem and kernel-check it
+    /// (requires `--rule`; see crates/lean)
+    Lean,
 }
 
 impl std::fmt::Display for InputFormat {
@@ -184,6 +187,9 @@ enum Command {
         bound: usize,
         #[arg(short = 'o', long, default_value = "text")]
         output: String,
+        /// Rewrite rule id selecting the Lean proof strategy (engine=lean)
+        #[arg(long)]
+        rule: Option<String>,
         /// Exit with status 2 when verification is inconclusive (Unknown/Timeout)
         #[arg(long)]
         fail_on_inconclusive: bool,
@@ -293,6 +299,7 @@ fn main() {
             engine,
             bound,
             output,
+            rule,
             fail_on_inconclusive,
         } => verify_cmd::run_verify(
             original,
@@ -302,10 +309,12 @@ fn main() {
             match engine {
                 VerifyEngine::Qed => verify_cmd::Engine::Qed,
                 VerifyEngine::Verieql => verify_cmd::Engine::Verieql,
+                VerifyEngine::Lean => verify_cmd::Engine::Lean,
             },
             verify_cmd::VerifyOptions {
                 output: &output,
                 bound,
+                rule: rule.as_deref(),
                 fail_on_inconclusive,
             },
         ),
