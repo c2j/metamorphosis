@@ -11,6 +11,31 @@ fi
 
 now=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
 
+# git state is collected BEFORE writing OUT (and OUT itself is excluded from
+# the dirty computation): the artifact must record the state of the checkout,
+# not its own write. Writing first is what corrupted the committed ENV-INFO
+# with the collector's own diffstat (third review, 应改 2).
+git_state=""
+if command -v git &>/dev/null; then
+  repo_root=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+  if [ -n "$repo_root" ]; then
+    commit=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+    # exclude the output file (any path form) from the dirty set
+    dirty_lines=$(git status --porcelain 2>/dev/null | grep -vF "ENV-INFO.md" || true)
+    dirty=$(printf '%s\n' "$dirty_lines" | grep -c . || true)
+    if [ "$dirty" -gt 0 ]; then
+      git_state="- git: $commit (dirty, $dirty files changed — 未提交的本地改动；不含本文件)"
+      diffstat=$(git status --porcelain 2>/dev/null | grep -vF "ENV-INFO.md" | cut -c4- | while read -r f; do git diff --stat -- "$f" 2>/dev/null; done | tail -5)
+    else
+      git_state="- git: $commit (clean)"
+    fi
+  else
+    git_state="- git: not a repository"
+  fi
+else
+  git_state="- git: not available"
+fi
+
 cat > "$OUT" << 'HEADER'
 # 环境版本信息（ENV-INFO）
 
@@ -19,27 +44,12 @@ cat > "$OUT" << 'HEADER'
 HEADER
 
 echo "- 采集时间: $now" >> "$OUT"
-
-# git state
-if command -v git &>/dev/null; then
-  repo_root=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
-  if [ -n "$repo_root" ]; then
-    commit=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-    dirty=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$dirty" -gt 0 ]; then
-      echo "- git: $commit (dirty, $dirty files changed — 未提交的本地改动)"
-      echo "- git diffstat:"
-      echo '```'
-      git diff --stat 2>/dev/null | tail -5 >> "$OUT"
-      echo '```' >> "$OUT"
-    else
-      echo "- git: $commit (clean)"
-    fi
-  else
-    echo "- git: not a repository"
-  fi
-else
-  echo "- git: not available"
+echo "$git_state" >> "$OUT"
+if [ -n "${diffstat:-}" ]; then
+  echo "- git diffstat:" >> "$OUT"
+  echo '```' >> "$OUT"
+  echo "$diffstat" >> "$OUT"
+  echo '```' >> "$OUT"
 fi
 
 # Lean toolchain
