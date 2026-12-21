@@ -26,6 +26,9 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Lean kernel checks + Mathlib cache warm-up are slow on a cold runner;
+    # a runaway full-Mathlib source build must hit this ceiling, not stall.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -61,10 +64,13 @@ jobs:
           key: ${{ runner.os }}-sqlsem-${{ hashFiles('crates/lean/sqlsem/lean-toolchain', 'crates/lean/sqlsem/lakefile.lean', 'crates/lean/sqlsem/Sqlsem/*.lean') }}
           restore-keys: ${{ runner.os }}-sqlsem-
 
-      - name: Build sqlsem (fetch deps, Mathlib prebuilt cache)
+      - name: Fetch Mathlib prebuilt cache (fail explicitly on failure)
         run: |
           cd crates/lean/sqlsem
-          lake exe cache get! || echo "WARNING: Mathlib cache get failed — falling back to a full Mathlib build"
+          # No silent fallback: if the prebuilt Mathlib cache cannot be
+          # fetched, fail here — falling through would silently slide into a
+          # 2-3h full Mathlib source build that eats the job timeout anyway.
+          lake exe cache get!
           lake build Sqlsem
 
       - name: Build
