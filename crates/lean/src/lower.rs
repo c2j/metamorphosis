@@ -161,12 +161,49 @@ fn lower_select(
         // `union-to-union-all` (Safe 标注存疑).
         Some(SetOperation::Union { right, .. }) => {
             let right_rel = lower_select(right, schema, env, rule)?;
+            // `Sqlsem.Union` unions row sets without a width check, so a
+            // width mismatch must be refused at lowering — otherwise two
+            // relations of different arity would be certified `Equivalent`
+            // over rows of mixed width (the model leaves row-width
+            // conformance to the `TableOK` premise, which never fires here).
+            let w1 = rel_width(&main_rel, env);
+            let w2 = rel_width(&right_rel, env);
+            if let (Some(a), Some(b)) = (w1, w2) {
+                if a != b {
+                    return Err(unsupported(format!(
+                        "UNION branch width mismatch ({a} vs {b} columns)"
+                    )));
+                }
+            }
             Ok(LRel::Union {
                 left: Box::new(main_rel),
                 right: Box::new(right_rel),
             })
         }
         Some(_) => Err(unsupported("INTERSECT / EXCEPT set operation")),
+    }
+}
+
+/// Infer the output width (column count) of a lowered relation, used for the
+/// UNION width-mismatch refusal. Table widths come from the env's interned
+/// column counts; every operator's width follows structurally. `None` only if
+/// a table field is missing from the env (cannot happen for lowered IR).
+fn rel_width(rel: &LRel, env: &EnvBuilder) -> Option<usize> {
+    match rel {
+        LRel::Table { field } => env
+            .fields
+            .iter()
+            .find(|(f, _, _)| f == field)
+            .map(|(_, _, c)| *c),
+        LRel::Filter { input, .. }
+        | LRel::FilterIn { input, .. }
+        | LRel::FilterNotIn { input, .. } => rel_width(input, env),
+        LRel::Project { targets, .. } => Some(targets.len()),
+        LRel::ProjectStar { input } => rel_width(input, env),
+        LRel::Join { left, right, .. } | LRel::LeftJoin { left, right, .. } => {
+            Some(rel_width(left, env)? + rel_width(right, env)?)
+        }
+        LRel::Union { left, .. } => rel_width(left, env),
     }
 }
 
@@ -251,6 +288,16 @@ fn lower_core(
         if subquery.where_clause.is_some() {
             return Err(unsupported("WHERE inside IN subquery (P1 boundary)"));
         }
+        // The subquery must satisfy the SAME SPJ slice as the main query.
+        // Without this, ORDER BY / LIMIT / OFFSET / FETCH / SELECT INTO /
+        // DISTINCT ON / FOR UPDATE inside the subquery would be silently
+        // dropped while the kernel still certifies `Equivalent` — a FALSE
+        // POSITIVE (the rewrite pair is genuinely inequivalent, e.g. an
+        // `IN (SELECT … ORDER BY … LIMIT 1)` only matches one row while the
+        // join matches all of them). The clause-specific refusals above stay
+        // first so aggregation / WHERE / set-ops keep their more precise
+        // messages; this catches everything else the main query refuses.
+        refuse_non_spj_select(subquery)?;
         let mut sub_tables: Vec<TableCtx> = Vec::new();
         let other = lower_from(&subquery.from, schema, env, 0, &mut sub_tables)?;
         if !matches!(other, LRel::Table { .. }) {

@@ -4,7 +4,7 @@
 做内核校验。与 QED（Z3）/ VeriEQL 并列的第三验证引擎，**零 Z3 依赖**——纯字符串
 发射 + 内核校验过的证明（无 `sorry` / `axiom`）。
 
-依据：伞仓 `docs/lean-sql-equivalence-research.md` §6（架构）/ §10（thin slice 计划）。
+依据：伞仓 GaussDB_Heptadecagon 仓库的 `docs/lean-sql-equivalence-research.md` §6（架构）/ §10（thin slice 计划）——该文件在本仓库（metamorphosis）内不存在。
 
 ## 第三方复现
 
@@ -13,7 +13,7 @@
 - **一键复现**：`bash crates/lean/scripts/repro.sh`（加 `--skip-bench` 跳过三引擎基准，只验 Lean）
 - **环境清单**：`bash crates/lean/scripts/collect-versions.sh`（写入 ENV-INFO.md）
 - **复现指南**：[docs/REPRODUCE.md](docs/REPRODUCE.md) — 前置条件、三条验证路径、预期输出、已知边界
-- **案例矩阵**：[docs/case-matrix.md](docs/case-matrix.md) — 116 条案例（Proven 47 / Refused 54 / Corpus 15），由测试自动生成
+- **案例矩阵**：[docs/case-matrix.md](docs/case-matrix.md) — 123 条案例（Proven 47 / Refused 61 / Corpus 15），由测试自动生成
 - **三引擎对比**：[docs/engine-comparison.md](docs/engine-comparison.md) — QED / VeriEQL / Lean 性能基准与分歧分析
 - **新增规则**：[docs/add-rule-theorem.md](docs/add-rule-theorem.md) — 非 Lean 工程师操作手册
 
@@ -32,7 +32,7 @@ crates/lean/
 │   ├── Sqlsem/Basic.lean   #   TypedRelation / Option 列 / 3VL / SPJ 算子 / 表达式语义
 │   └── Sqlsem/Lemmas.lean  #   3VL 律、投影恒等、between≡eq、NVL≡CASE、filter-join 交换
 ├── docs/add-rule-theorem.md  # 新增规则定理的操作手册（非 Lean 工程师可照做）
-└── tests/                  #   116 案例矩阵（逐案例期望断言+内核校验）+ 定理发射断言 + 语料发射成功率 + 三引擎基准
+└── tests/                  #   123 案例矩阵（逐案例期望断言+内核校验）+ 定理发射断言 + 语料发射成功率 + 三引擎基准
 ```
 
 ## 用法
@@ -40,6 +40,7 @@ crates/lean/
 ```bash
 # 三引擎之一（与前两个引擎同样的两个 SQL 文件 + schema）
 metamorphosis verify orig.sql rew.sql --engine lean --rule between-to-eq --sql-dir schema/
+# --schema 亦接受 schema JSON（与 QED/VeriEQL 同格式）或 DDL 文本（自动识别）
 # 结果：✓ Equivalent（内核校验；端到端 ~1-2s/条，主开销是 lake env lean 进程启动，
 #      非内核校验本身——内核校验 <100ms）
 #      ? Unproven（定理被内核拒绝：语义缺口或前提缺失）
@@ -75,9 +76,14 @@ UNION/UNION ALL 真正 diverge 的特征（NULL 模式匹配、隐式类型转�
 - 关系 = 列数标签 + `Finset Row`（集合语义，bag 多重性明确在面外）；
 - 单元格 = `Option Dom`（NULL = `none`），谓词求值 = `Option Bool` 三值逻辑，
   `Filter` 只保留 `some true`；
-- 算子：`Filter / Project / ProjectStar / Join / Union`；表达式白名单：
-  四则、`%`、`||`、`NVL`、`CASE WHEN e IS NULL …`；前提以显式定理假设存在
-  （`TableOK`、`CellInt`）——这是 Lean 轴相对 SMT 的核心卖点（前提可读可审）。
+- 关系算子：`Filter / Project / ProjectStar / Join / LeftJoin / Union /
+  FilterIn / FilterNotIn`；谓词：比较、`AND/OR/NOT`、`IS NULL`、`BETWEEN`；
+  表达式白名单：四则、`%`（及 A-mode `MOD(n,0)` 形 `modA`）、`||`（标准
+  NULL 传播形与 A-mode `concatA`）、DuckDB `concat`（`concatDd`）、`NVL`、
+  `CASE WHEN e IS NULL …`（`caseWhen`）、等值 CASE 链 `caseEq`（DECODE 与
+  简单 `CASE s WHEN …` 均降译到此，NULL 模式拒绝）；前提以显式定理假设存在
+  （`TableOK`、`CellInt`、双侧 NOT NULL）——这是 Lean 轴相对 SMT 的核心
+  卖点（前提可读可审）。
 
 形状参照 SeQLean（arXiv 2611.33181），代码自写（LeanDatabase 无 License，
 只作参考不 vendor）。

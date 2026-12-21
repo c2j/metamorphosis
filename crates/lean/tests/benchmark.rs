@@ -15,7 +15,6 @@ use metamorphosis_verieql::types::{Bound, Semantics};
 use metamorphosis_verieql::types::{ColumnType, ProofResult, TableSchema};
 use metamorphosis_verieql::VeriEql;
 use ogsql_parser::Parser;
-use std::time::Duration;
 use std::time::Instant;
 
 type EngineStats = (&'static str, Vec<u128>, Vec<u128>, Vec<u128>);
@@ -221,8 +220,10 @@ fn bench_ctx_rows(
         ctx.stats[i].1.push(v.ms);
     }
     let trunc = |s: &str| {
-        if s.len() > 120 {
-            format!("{} …", &s[..120])
+        // char-boundary safe: engine labels may contain multi-byte characters
+        if s.chars().count() > 120 {
+            let cut: String = s.chars().take(120).collect();
+            format!("{cut} …")
         } else {
             s.to_string()
         }
@@ -366,7 +367,7 @@ fn three_engine_benchmark() {
 
     let mut md = String::new();
     md.push_str("# 三引擎对比基准（QED / VeriEQL / Lean）\n\n");
-    md.push_str("> 案例集：case-matrix 101 条 + tests/regress corpus 15 条。timeout 上限 60 s/条（VeriEQL 无内部超时参数，以实测墙钟为准）。Lean 计时含 `lake env lean` 端到端（首次调用已预热 lake build）。基准测试不改功能代码。\n\n");
+    md.push_str("> 案例集：case-matrix 108 条 + tests/regress corpus 15 条。timeout 上限 60 s/条（VeriEQL 无内部超时参数，以实测墙钟为准）。Lean 计时含 `lake env lean` 端到端（首次调用已预热 lake build）。基准测试不改功能代码。\n\n");
     md.push_str("\n**生成方式**：`cargo test -p metamorphosis-lean --test benchmark` 自动生成本文的汇总表和逐案例表。§4.1 假反例率口径由程序按本表逐行实算（分子= QED `refuted` ∧ Expected::Proven）；其余分歧分析和选型建议为人工分析（基于数据 + QED 编码器源码阅读）。环境版本见 [ENV-INFO.md](ENV-INFO.md)。\n");
     md.push_str("## 1. 汇总\n\n");
     md.push_str(&summary);
@@ -415,9 +416,22 @@ fn three_engine_benchmark() {
     md.push_str("### 4.2 维度对比\n\n");
     md.push_str("| 维度 | QED (Z3) | VeriEQL (Z3) | Lean 4 |\n");
     md.push_str("|---|---|---|---|\n");
-    md.push_str(
-        "| 速度 | **2-4ms/条** | **<1ms/条** | ~1-2s/条（lake env lean 进程+elaboration） |\n",
-    );
+    // 速度由本表 stats 实算（平均 ms/条），与 §1 汇总表同源——不再硬编码
+    let speed = |i: usize| -> String {
+        let n = stats[i].1.len().max(1);
+        let avg = wall[i] / n as u128;
+        if avg >= 1000 {
+            format!("{:.1}s/条", avg as f64 / 1000.0)
+        } else {
+            format!("{avg}ms/条")
+        }
+    };
+    md.push_str(&format!(
+        "| 速度（本次实算平均） | {} | {} | {}（lake env lean 进程+elaboration 开销为主） |\n",
+        speed(0),
+        speed(1),
+        speed(2)
+    ));
     md.push_str(&format!(
         "| 判定正确性 | 函数族正案例假反例率 {}（§4.1 多口径） | 高（bag 语义正确） | 高（内核校验，0 假结果） |\n",
         pct_rate(fn_pos_refuted, fn_pos_total)
@@ -443,10 +457,4 @@ fn three_engine_benchmark() {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/engine-comparison.md");
     std::fs::write(&out_path, md).expect("write engine-comparison.md");
     println!("benchmark written to {}", out_path.display());
-}
-
-// silence unused-import warnings for the Duration used indirectly
-#[allow(unused)]
-fn _d() -> Duration {
-    Duration::from_secs(1)
 }

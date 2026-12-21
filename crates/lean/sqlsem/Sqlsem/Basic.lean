@@ -3,7 +3,8 @@ Copyright (c) 2026 GaussDB Heptadecagon contributors. Released under MIT OR Apac
 
 Sqlsem.Basic — core semantic model of the verified SQL slice.
 
-Design notes (see `docs/lean-sql-equivalence-research.md` §6 / §10):
+Design notes (see the umbrella-repo file `docs/lean-sql-equivalence-research.md`
+§6 / §10 — it lives in the GaussDB_Heptadecagon repo, not in this one):
 
 * **Set semantics.** A relation is a `Finset` of rows; duplicate rows collapse.
   Bag (multiset) semantics are explicitly out of scope for the thin slice.
@@ -285,8 +286,11 @@ def Join (c : Pred) (a b : TypedRelation) : TypedRelation :=
       (fun r => evalPred c r = some true)⟩
 
 /-- `a UNION b` (also used for `UNION ALL`: under set semantics both are set
-  union; the bag-multiplicity difference is out of scope and the emitter
-  refuses mismatched column counts). Precondition: `a.cols = b.cols`. -/
+  union; the bag-multiplicity difference is out of scope). Precondition:
+  `a.cols = b.cols` — the ROW SETS are unioned without a width check, so the
+  emitter must refuse width-mismatched UNION pairs at lowering time (it
+  infers each branch's column count and refuses on mismatch; the model
+  itself leaves row-width conformance to the `TableOK` premise). -/
 def Union (a b : TypedRelation) : TypedRelation :=
   ⟨a.cols, a.rows ∪ b.rows⟩
 

@@ -7,6 +7,7 @@ on:
       - "crates/qed/**"
       - "crates/core/**"
       - "crates/rules/**"
+      - "crates/lean/**"
       - "Cargo.toml"
       - "Cargo.lock"
   pull_request:
@@ -15,6 +16,7 @@ on:
       - "crates/qed/**"
       - "crates/core/**"
       - "crates/rules/**"
+      - "crates/lean/**"
   workflow_dispatch:
 
 env:
@@ -43,10 +45,32 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      # crates/lean kernel-checks its theorems with `lake env lean` (no Lean
+      # on the runner => case_matrix fails). Install the pinned toolchain and
+      # warm the sqlsem/Mathlib build so `cargo test --workspace` stays green
+      # AND keeps its strictness (kernel-checked proofs still run here).
+      - name: Install elan (Lean toolchain manager)
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache sqlsem lake build (Mathlib oleans)
+        uses: actions/cache@v4
+        with:
+          path: crates/lean/sqlsem/.lake
+          key: ${{ runner.os }}-sqlsem-${{ hashFiles('crates/lean/sqlsem/lean-toolchain', 'crates/lean/sqlsem/lakefile.lean', 'crates/lean/sqlsem/Sqlsem/*.lean') }}
+          restore-keys: ${{ runner.os }}-sqlsem-
+
+      - name: Build sqlsem (fetch deps, Mathlib prebuilt cache)
+        run: |
+          cd crates/lean/sqlsem
+          lake exe cache get! || echo "WARNING: Mathlib cache get failed — falling back to a full Mathlib build"
+          lake build Sqlsem
+
       - name: Build
         run: cargo build --workspace
 
-      - name: Run all tests (including Z3 E2E)
+      - name: Run all tests (including Z3 E2E and Lean kernel checks)
         run: cargo test --workspace
 
   lint:

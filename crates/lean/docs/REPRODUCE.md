@@ -53,7 +53,12 @@ cargo test -p metamorphosis-lean --test case_matrix
 ```bash
 # 1. 无 sorry / axiom 的 grep 命令
 grep -rn "sorry\|axiom" crates/lean/sqlsem/Sqlsem/ --include="*.lean"
-# 预期输出: 空（0 hits）
+# 预期输出: 仅 2 条注释命中（`documented axiom` 字样，均为对建模边界的诚实
+# 标注，非代码位置的 sorry/axiom）：
+#   Sqlsem/Basic.lean:…   DuckDB concat 行为是 spinduck 实证的 documented axiom
+#   Sqlsem/Lemmas.lean:…  concatA_concatDd_eval 同上
+# 代码位置（theorem/def 中的 sorry、axiom 声明）为 0 hits；
+# repro.sh 的门禁用 `grep -rnE "^[[:space:]]*(sorry |axiom [a-z])"`，预期 0 hits
 
 # 2. 任选一条案例手工跑 verify --engine lean
 cargo build -p metamorphosis-cli
@@ -64,6 +69,9 @@ CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(100), email VARCHAR(200
 EOF
 ./target/debug/metamorphosis verify /tmp/orig.sql /tmp/rew.sql --engine lean --rule nvl-to-case --schema /tmp/schema.sql
 # 预期输出: "✓ Equivalent (Lean kernel-checked in …ms)"
+# --schema 契约（三引擎一致）：接受 schema JSON（{"users": {"id": "INTEGER", …}}，
+# 列序按字母序确定，与 QED/VeriEQL 同一格式）或 DDL 文本（按首字符自动识别）；
+# JSON/DDL 解析失败会显式报错并以退出码 1 终止，不会静默吞掉。
 
 # 3. 抽一条定理在 Lean 里 #print axioms 核验
 cd crates/lean/sqlsem
@@ -75,7 +83,10 @@ open Sqlsem
 #print axioms filter_or_union
 EOF
 lake env lean /tmp/CheckAxioms.lean
-# 预期输出: 每条定理只依赖 'Propositional'（无 sorryAx）
+# 预期输出（每条形如）:
+#   'Sqlsem.join_project_filterin' depends on axioms: [propext, Classical.choice, Quot.sound]
+# 即仅依赖 Lean 标准公理（propext / Classical.choice / Quot.sound），
+# 无 sorryAx——若出现 sorryAx 说明证明被替换成了 sorry。
 # 注意：`open Sqlsem` 必须保留——定理名在 Sqlsem 命名空间内，缺 open 会报
 # unknown constant；若根模块尚未 lake build，先跑一次 lake build Sqlsem。
 ```
@@ -92,7 +103,7 @@ bash scripts/repro.sh --skip-bench
 2. 环境版本信息采集（写入 ENV-INFO.md）
 3. `lake build Sqlsem`（语义库编译）
 4. `cargo test -p metamorphosis-lean --test case_matrix --test theorems --test corpus -- --nocapture`
-   （116 案例矩阵逐案例期望断言 + 内核校验 + theorems + corpus 发射率打印；自动再生 case-matrix.md。
+   （108 案例矩阵逐案例期望断言 + 内核校验 + theorems + corpus 发射率打印；自动再生 case-matrix.md。
    **`--skip-bench` 在此真正跳过基准**——benchmark target 不在该命令的目标集里）
 5. 全树 grep 无 sorry/axiom
 6. case-matrix.md 与提交版一致性检查（git diff 比对，不重跑测试）
@@ -110,8 +121,8 @@ bash scripts/repro.sh --skip-bench
 
 **预期输出末尾**：
 ```
-  ✓ 案例总数 = 116 (≥ 100)
-  ✓ 逐案例核对：116 行判定均与期望一致（含 FAILED 必失败的强制），0 条 FAILED
+  ✓ 案例总数 = 123 (≥ 100)
+  ✓ 逐案例核对：123 行判定均与期望一致（含 FAILED 必失败的强制），0 条 FAILED
   ✓ Proven 计数自洽：头部 = 正文 = 47 (≥ 40)
   ✓ cargo test 通过: 3 组（case matrix 逐案例断言含内核校验失败必红）
   ✓ 全树 grep 0 hits（无 sorry/axiom）
@@ -130,7 +141,7 @@ bash scripts/repro.sh        # 不加 --skip-bench，含 QED/VeriEQL
 
 **预期输出**：
 - 汇总表 3 行（QED/VeriEQL/Lean），含平均/中位/P95 耗时；
-- 逐案例表 116 行（101 case-matrix + 15 regress）；
+- 逐案例表 123 行（108 case-matrix + 15 regress）；
 - QED 在 NVL/COALESCE/DECODE/MOD/concat 五族正案例上全部 refuted（假反例——这是 QED
   **已文档化**的 uninterpreted-function 建模边界的实证量化，非新发现；假反例率按多口径
   实算见 engine-comparison.md §4.1）；

@@ -1,10 +1,13 @@
-//! End-to-end tests for the three provable rewrite rules.
+//! End-to-end tests for the provable rewrite rules (emission shape + kernel).
 //!
-//! The first three tests assert the *emitted Lean source* shape (they run
-//! everywhere). The final test runs the full pipeline (`lake build` +
-//! `lake env lean`) when a Lean toolchain is available; it is skipped
-//! (with an explicit message) otherwise, so CI without Lean still passes
-//! while local runs get the kernel-checked verdict.
+//! The emission-shape tests run everywhere (no Lean toolchain needed). The
+//! final test runs the full pipeline (`lake build` + `lake env lean`) when a
+//! Lean toolchain is available and otherwise returns early with an explicit
+//! SKIP message — note this only makes THIS test tolerant of a missing
+//! toolchain: the case-matrix test (and `cargo test --workspace`) still
+//! require Lean, which CI installs (qed-verify.yml: elan + Mathlib cache).
+//! Without Lean, `cargo test -p metamorphosis-lean --test theorems` alone
+//! passes; the full crate suite does not.
 
 use metamorphosis_lean::{emit_program, extract_schema, EmitOutcome};
 use ogsql_parser::{ParseOptions, Parser};
@@ -229,4 +232,24 @@ fn find_lake() -> Option<std::path::PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let elan = std::path::PathBuf::from(home).join(".elan/bin/lake");
     elan.is_file().then_some(elan)
+}
+
+// ── Unicode string literals are emitted losslessly ───────────────────────
+
+/// Non-ASCII literals (中文 / emoji) must reach the Lean module verbatim —
+/// the previous `\xNN` byte escape truncated multi-byte code points, so the
+/// theorem was stated over silently rewritten strings.
+#[test]
+fn should_emit_unicode_string_literals_verbatim() {
+    let src = emit_for(
+        "SELECT id, NVL(name, '中文🎉') FROM users",
+        "SELECT id, CASE WHEN name IS NULL THEN '中文🎉' ELSE name END FROM users",
+        "nvl-to-case",
+    );
+    assert!(src.contains("中文🎉"), "raw literal lost:\n{src}");
+    assert!(
+        !src.contains("\\x"),
+        "byte-truncated escape present:\n{src}"
+    );
+    assert!(src.contains("theorem r_nvl_to_case_equiv"), "{src}");
 }

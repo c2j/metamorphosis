@@ -108,7 +108,7 @@ step_time
 # ── cargo test（case matrix + 内核校验 + theorems + corpus [+ benchmark]）──
 # 注意：benchmark target 单独运行（约 7 分钟：逐案例跑 QED/VeriEQL/Lean 三引擎）。
 # --skip-bench 时完全不运行 benchmark target——这是真跳过，不是只跳过第二轮。
-begin_step "cargo test -p metamorphosis-lean（115 案例矩阵 + 内核校验，--nocapture）"
+begin_step "cargo test -p metamorphosis-lean（123 案例矩阵 + 内核校验，--nocapture）"
 cd "$META_ROOT"
 lake_bin_path="$HOME/.elan/bin"
 export PATH="$lake_bin_path:$PATH"
@@ -213,7 +213,7 @@ bad_proven=$(grep -cE '\| Proven → (FAILED|Unsupported|NoProofStrategy)' "$cm_
 bad_unsup=$(grep -cE '\| Unsupported → (FAILED|Proven|NoProofStrategy)' "$cm_path" || true)
 bad_nps=$(grep -cE '\| NoProofStrategy → (FAILED|Proven|Unsupported)' "$cm_path" || true)
 n_failed=$(grep -c "FAILED" "$cm_path" || true)
-n_rows=$(grep -cE ' → ' "$cm_path" || true)
+n_rows=$(grep -E "^\| [a-z0-9_]+" "$cm_path" | grep -cE ' → ' || true)
 if [ "$bad_proven" = "0" ] && [ "$bad_unsup" = "0" ] && [ "$bad_nps" = "0" ] && [ "$n_failed" = "0" ]; then
   echo "  ✓ 逐案例核对：$n_rows 行判定均与期望一致（含 FAILED 必失败的强制），0 条 FAILED"
 else

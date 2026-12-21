@@ -1,7 +1,8 @@
 //! ogsql2lean — emit Lean 4 equivalence theorems for SQL rewrite pairs.
 //!
 //! Third verification engine for metamorphosis (alongside QED/VeriEQL), per
-//! `docs/lean-sql-equivalence-research.md` §6/§10: lowers an
+//! the umbrella-repo file `docs/lean-sql-equivalence-research.md` §6/§10
+//! (lives in GaussDB_Heptadecagon, not in this repository): lowers an
 //! `ogsql-parser` `Statement::Select` pair to a thin set-semantics relation
 //! IR, emits a generated Lean module against the hand-written `sqlsem`
 //! semantic library (pinned Mathlib), and type-checks it with `lake env lean`.

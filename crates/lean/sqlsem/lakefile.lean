@@ -8,7 +8,7 @@ This library is the semantic target of the `ogsql2lean` emitter (`crates/lean`,
 Rust side). It models a deliberately narrow slice of SQL:
 
 * **set semantics** — a relation is a `Finset` of rows (bag multiplicity is
-  out of scope; see `docs/lean-sql-equivalence-research.md` §7),
+  out of scope; see the umbrella-repo `docs/lean-sql-equivalence-research.md` §7),
 * **nullable columns** — a cell is `Option Dom`, i.e. SQL NULL is `none`,
 * **three-valued logic** — predicates evaluate to `Option Bool` and a row is
   kept by `Filter` only when the predicate evaluates to `some true`,

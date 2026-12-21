@@ -1,6 +1,6 @@
 # Lean 引擎验证案例矩阵
 
-> 总数 116 = Proven 47（内核校验通过，实际内核结果计数）+ Refused 54（具名拒绝：Unsupported / NoProofStrategy）+ Corpus 15（regress 端到端配对，记录发射判定）。分布满足 §10 P1 判据（Proven ≥ 40、Refused ≥ 40、总数 ≥ 100）。每条案例的期望结果预先断言于 `crates/lean/tests/case_matrix.rs`，任何一条内核失败都会使测试变红；本文档由该测试自动生成，禁止手改。
+> 总数 123 = Proven 47（内核校验通过，实际内核结果计数）+ Refused 61（具名拒绝：Unsupported / NoProofStrategy）+ Corpus 15（regress 端到端配对，记录发射判定）。分布满足 §10 P1 判据（Proven ≥ 40、Refused ≥ 40、总数 ≥ 100）。每条案例的期望结果预先断言于 `crates/lean/tests/case_matrix.rs`，任何一条内核失败都会使测试变红；本文档由该测试自动生成，禁止手改。
 
 > **证明深度标注**：`Proven`（实质语义定理，6 条规则）= 两侧为不同的 IR 项、定理携带真实的集合语义 / 3VL 内容；`Proven (definitional lemma)`（定义展开引理，2 条规则：concat-align / mod-zero-guard）= 由仅展开表达式求值器的引理闭合；`Proven (definitional rfl)`（定义性 rfl，3 条规则：union-to-union-all / nvl-to-coalesce / decode-to-case）= 两侧降译为同一 IR 项、证明为 `rfl`，等价性由降译规则本身编码，对「openGauss 语义是否等价」这一问题的证明力为零。三条 rfl 规则在模型片段内**无法**做成实质定理：DECODE 与 CASE 实际 diverge 的特征（NULL=NULL 匹配、隐式类型转换）与 UNION/UNION ALL 实际 diverge 的特征（bag 多重性）都恰好在本片段之外（见 engine-comparison.md §3.2）。
 
@@ -46,35 +46,42 @@
 | uua_pos_two_col | union-to-union-all | SELECT id, price FROM products WHERE price = 1 UNION SELECT id, price FROM products WHERE price = 2 | Proven → Proven (definitional rfl) |
 | uua_pos_filters | union-to-union-all | SELECT id FROM products WHERE price <= 1 UNION SELECT id FROM products WHERE price >= 9 | Proven → Proven (definitional rfl) |
 | uua_pos_no_filter | union-to-union-all | SELECT id FROM products UNION SELECT id FROM products | Proven → Proven (definitional rfl) |
-| uua_pos_where | union-to-union-all | SELECT id FROM products WHERE id = 1 UNION SELECT id FROM products WHERE id = 2 | Proven → Proven (definitional rfl) |
+| uua_pos_and_filters | union-to-union-all | SELECT id FROM products WHERE price = 1 AND id = 1 UNION SELECT id FROM products WHERE price = 2 AND id = 2 | Proven → Proven (definitional rfl) |
+| uua_oos_width_mismatch | union-to-union-all | SELECT id FROM products WHERE price = 1 UNION SELECT id, price FROM products WHERE price = 2 | Unsupported → Unsupported (UNION branch width mismatch) |
 | uua_neg_branch_diff | union-to-union-all | SELECT id FROM products WHERE price = 1 UNION SELECT id FROM products WHERE price = 2 | NoProofStrategy → NoProofStrategy (UNION branches differ) |
 | uua_neg_not_union | union-to-union-all | SELECT id FROM products WHERE price = 1 | NoProofStrategy → NoProofStrategy (original side is not a UNION) |
 | uua_oos_intersect | union-to-union-all | SELECT id FROM products INTERSECT SELECT id FROM products | Unsupported → Unsupported (INTERSECT) |
 | uua_oos_agg | union-to-union-all | SELECT id, COUNT(*) FROM products GROUP BY id UNION SELECT id FROM products | Unsupported → Unsupported (GROUP BY) |
 | inj_pos_basic | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users) | Proven → Proven |
-| inj_pos_star | in-to-join | SELECT * FROM orders WHERE user_id IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (unexpected shapes) |
-| inj_pos_two_col_inner | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users WHERE name = 'x') | Unsupported → Unsupported (WHERE inside IN subquery) |
+| inj_neg_star_shape | in-to-join | SELECT * FROM orders WHERE user_id IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (unexpected shapes) |
+| inj_oos_subquery_where | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users WHERE name = 'x') | Unsupported → Unsupported (WHERE inside IN subquery) |
 | inj_pos_big_keys | in-to-join | SELECT id, user_id, amount FROM orders WHERE id IN (SELECT id FROM users) | Proven → Proven |
-| inj_pos_where_outer | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users) AND id = 1 | Unsupported → Unsupported (subqueries / LIKE / IN-list out of slice) |
+| inj_oos_and_where | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users) AND id = 1 | Unsupported → Unsupported (subqueries / LIKE / IN-list out of slice) |
 | inj_neg_agg_subq | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT COUNT(*) FROM users) | Unsupported → Unsupported (function 'count' not in the expression whitelist) |
 | inj_neg_key_diff | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (IN key and join key differ) |
 | inj_oos_join_subq | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users, products) | Unsupported → Unsupported (IN subquery over multiple/joined FROM tables) |
 | inj_oos_inlist | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (1, 2, 3) | Unsupported → Unsupported (out of slice) |
+| inj_oos_subquery_orderby_limit | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users ORDER BY id LIMIT 1) | Unsupported → Unsupported (ORDER BY) |
+| inj_oos_subquery_limit | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users LIMIT 1) | Unsupported → Unsupported (LIMIT / OFFSET / FETCH) |
+| inj_oos_subquery_for_update | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users FOR UPDATE) | Unsupported → Unsupported (FOR UPDATE / FOR SHARE) |
+| inj_oos_subquery_distinct_on | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT DISTINCT ON (id) id FROM users) | Unsupported → Unsupported (DISTINCT ON) |
+| inj_oos_subquery_into | in-to-join | SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id INTO tmp FROM users) | Unsupported → Unsupported (SELECT INTO / BULK COLLECT) |
 | nja_pos_basic | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users) | Proven → Proven |
 | nja_pos_big | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users) | Proven → Proven |
-| nja_pos_two | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users) | Proven → Proven |
-| nja_pos_where | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT amount FROM users) AND id = 1 | Unsupported → Unsupported (subqueries / LIKE / IN-list out of slice) |
-| nja_pos_inner_join_form | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (rewritten base must be a LEFT JOIN) |
+| nja_pos_outer_key_first | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users) | Proven → Proven |
+| nja_oos_and_where | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT amount FROM users) AND id = 1 | Unsupported → Unsupported (subqueries / LIKE / IN-list out of slice) |
+| nja_neg_inner_join_form | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (rewritten base must be a LEFT JOIN) |
 | nja_neg_nullable_inner | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (NOT NULL premise missing: the inner key column is nullable) |
-| nja_neg_nullable_inner_and_outer | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (NOT NULL premise missing: the inner key column is nullable) |
+| nja_neg_isnull_col_mismatch | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (IS NULL column does not match the inner (right) table's key) |
 | nja_neg_nullable_outer_only | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users) | NoProofStrategy → NoProofStrategy (NOT NULL premise missing: the outer key column is nullable) |
 | nja_oos_agg | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT amount FROM users GROUP BY amount) | Unsupported → Unsupported (aggregation inside IN subquery) |
 | nja_oos_subquery | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users WHERE EXISTS (SELECT 1 FROM products)) | Unsupported → Unsupported (WHERE inside IN subquery) |
+| nja_oos_subquery_limit | not-in-to-anti-join | SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users LIMIT 1) | Unsupported → Unsupported (LIMIT / OFFSET / FETCH) |
 | cat_pos_basic | concat-align | SELECT name \|\| email FROM users | Proven → Proven (definitional lemma) |
 | cat_pos_mixed | concat-align | SELECT name \|\| 'x' FROM users | Proven → Proven (definitional lemma) |
 | cat_pos_3col | concat-align | SELECT id, name \|\| email FROM users | Proven → Proven (definitional lemma) |
 | cat_pos_multi | concat-align | SELECT name \|\| 'a', email \|\| 'b' FROM users | Proven → Proven (definitional lemma) |
-| cat_pos_int_lit | concat-align | SELECT email \|\| name FROM users | Proven → Proven (definitional lemma) |
+| cat_pos_swap_operands | concat-align | SELECT email \|\| name FROM users | Proven → Proven (definitional lemma) |
 | cat_neg_operand_diff | concat-align | SELECT name \|\| email FROM users | NoProofStrategy → NoProofStrategy (target pair is not an A-mode ‖ → concat rewrite) |
 | cat_neg_still_concat | concat-align | SELECT name \|\| email FROM users | NoProofStrategy → NoProofStrategy (no ‖ → concat rewrite found) |
 | cat_neg_where | concat-align | SELECT name \|\| email FROM users WHERE id = 1 | NoProofStrategy → NoProofStrategy (sides must be plain projections) |

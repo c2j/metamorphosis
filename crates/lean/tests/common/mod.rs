@@ -15,9 +15,10 @@ pub enum Expected {
     NoProofStrategy(&'static str),
 }
 
-impl Expected {}
-
-#[allow(dead_code)] // shared: expected used only by case_matrix
+// `#[allow(dead_code)]` below is load-bearing: common/ is compiled once per
+// test target and each harness uses a different subset of the helpers, so
+// some items are dead in some compilations but used in others.
+#[allow(dead_code)]
 pub struct CaseDef {
     pub id: &'static str,
     pub rule: &'static str,
@@ -48,7 +49,7 @@ pub fn parse_one(sql: &str) -> ogsql_parser::ast::Statement {
     out.statements.into_iter().next().unwrap().statement
 }
 
-#[allow(dead_code)] // shared: used only by case_matrix
+#[allow(dead_code)] // used by case_matrix only; dead in the benchmark binary
 pub fn schema_of(ddl: &str) -> LeanSchema {
     let (infos, errors) = Parser::parse_sql(ddl);
     assert!(
@@ -62,13 +63,6 @@ pub fn schema_of(ddl: &str) -> LeanSchema {
 pub const USERS3: &str =
     "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(100), email VARCHAR(200));";
 pub const PRODUCTS2: &str = "CREATE TABLE products (id INTEGER PRIMARY KEY, price INTEGER);";
-const _UNUSED_ORDERS_NOTNULL: &str =
-    "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL);";
-const _UNUSED_USERS_NOTNULL: &str =
-    "CREATE TABLE users (id INTEGER PRIMARY KEY NOT NULL, name VARCHAR(100));";
-// const USERS_NULLABLE_KEY: &str = "CREATE TABLE users (id INTEGER, name VARCHAR(100));";
-const _UNUSED_ORDERS_NULLABLE_KEY: &str =
-    "CREATE TABLE orders (id INTEGER, user_id INTEGER, amount INTEGER);";
 pub const ORDERS_USERS: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL); CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(100));";
 pub const ORDERS_USERS_NULLABLE: &str = "CREATE TABLE orders (id INTEGER, user_id INTEGER, amount INTEGER); CREATE TABLE users (id INTEGER, name VARCHAR(100));";
 /// Outer keys nullable, inner key NOT NULL — isolates the outer-null refusal
@@ -391,14 +385,14 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT id FROM products UNION ALL SELECT id FROM products",
         Expected::Proven
     );
-    push!(
-        "uua_pos_where",
-        "union-to-union-all",
-        PRODUCTS2,
-        "SELECT id FROM products WHERE id = 1 UNION SELECT id FROM products WHERE id = 2",
-        "SELECT id FROM products WHERE id = 1 UNION ALL SELECT id FROM products WHERE id = 2",
-        Expected::Proven
-    );
+    push!("uua_pos_and_filters", "union-to-union-all", PRODUCTS2,
+        "SELECT id FROM products WHERE price = 1 AND id = 1 UNION SELECT id FROM products WHERE price = 2 AND id = 2",
+        "SELECT id FROM products WHERE price = 1 AND id = 1 UNION ALL SELECT id FROM products WHERE price = 2 AND id = 2",
+        Expected::Proven);
+    push!("uua_oos_width_mismatch", "union-to-union-all", PRODUCTS2,
+        "SELECT id FROM products WHERE price = 1 UNION SELECT id, price FROM products WHERE price = 2",
+        "SELECT id FROM products WHERE price = 1 UNION ALL SELECT id, price FROM products WHERE price = 2",
+        Expected::Unsupported("UNION branch width mismatch"));
     push!(
         "uua_neg_branch_diff",
         "union-to-union-all",
@@ -437,11 +431,11 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
         Expected::Proven);
-    push!("inj_pos_star", "in-to-join", ORDERS_USERS,
+    push!("inj_neg_star_shape", "in-to-join", ORDERS_USERS,
         "SELECT * FROM orders WHERE user_id IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
         Expected::NoProofStrategy("unexpected shapes"));
-    push!("inj_pos_two_col_inner", "in-to-join", ORDERS_USERS,
+    push!("inj_oos_subquery_where", "in-to-join", ORDERS_USERS,
         "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users WHERE name = 'x')",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
         Expected::Unsupported("WHERE inside IN subquery"));
@@ -449,7 +443,7 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT id, user_id, amount FROM orders WHERE id IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.id",
         Expected::Proven);
-    push!("inj_pos_where_outer", "in-to-join", ORDERS_USERS,
+    push!("inj_oos_and_where", "in-to-join", ORDERS_USERS,
         "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users) AND id = 1",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id WHERE id = 1",
         Expected::Unsupported("subqueries / LIKE / IN-list out of slice"));
@@ -473,6 +467,29 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT orders.id, orders.user_id, orders.amount FROM orders",
         Expected::Unsupported("out of slice")
     );
+    // B1 regression (third review): clauses INSIDE the IN subquery used to be
+    // silently dropped while the kernel certified `Equivalent`. Each of these
+    // must be refused with a named reason.
+    push!("inj_oos_subquery_orderby_limit", "in-to-join", ORDERS_USERS,
+        "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users ORDER BY id LIMIT 1)",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
+        Expected::Unsupported("ORDER BY"));
+    push!("inj_oos_subquery_limit", "in-to-join", ORDERS_USERS,
+        "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users LIMIT 1)",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
+        Expected::Unsupported("LIMIT / OFFSET / FETCH"));
+    push!("inj_oos_subquery_for_update", "in-to-join", ORDERS_USERS,
+        "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id FROM users FOR UPDATE)",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
+        Expected::Unsupported("FOR UPDATE / FOR SHARE"));
+    push!("inj_oos_subquery_distinct_on", "in-to-join", ORDERS_USERS,
+        "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT DISTINCT ON (id) id FROM users)",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
+        Expected::Unsupported("DISTINCT ON"));
+    push!("inj_oos_subquery_into", "in-to-join", ORDERS_USERS,
+        "SELECT id, user_id, amount FROM orders WHERE user_id IN (SELECT id INTO tmp FROM users)",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.user_id",
+        Expected::Unsupported("SELECT INTO / BULK COLLECT"));
 
     // ── not-in-to-anti-join (NOT NULL premises explicit) ─────────────────
     push!("nja_pos_basic", "not-in-to-anti-join", ORDERS_USERS,
@@ -483,15 +500,17 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.amount WHERE users.id IS NULL",
         Expected::Proven);
-    push!("nja_pos_two", "not-in-to-anti-join", ORDERS_USERS,
+    // Join condition written outer-key-first (`orders.amount = users.id`) —
+    // exercises the unswapped path of the lemma instantiation.
+    push!("nja_pos_outer_key_first", "not-in-to-anti-join", ORDERS_USERS,
         "SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users)",
-        "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.amount WHERE users.id IS NULL",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON orders.amount = users.id WHERE users.id IS NULL",
         Expected::Proven);
-    push!("nja_pos_where", "not-in-to-anti-join", ORDERS_USERS,
+    push!("nja_oos_and_where", "not-in-to-anti-join", ORDERS_USERS,
         "SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT amount FROM users) AND id = 1",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.amount = orders.amount WHERE users.amount IS NULL",
         Expected::Unsupported("subqueries / LIKE / IN-list out of slice"));
-    push!("nja_pos_inner_join_form", "not-in-to-anti-join", ORDERS_USERS,
+    push!("nja_neg_inner_join_form", "not-in-to-anti-join", ORDERS_USERS,
         "SELECT id, user_id, amount FROM orders WHERE amount NOT IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders INNER JOIN users ON users.id = orders.amount",
         Expected::NoProofStrategy("rewritten base must be a LEFT JOIN"));
@@ -499,10 +518,10 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users)",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
         Expected::NoProofStrategy("NOT NULL premise missing: the inner key column is nullable"));
-    push!("nja_neg_nullable_inner_and_outer", "not-in-to-anti-join", ORDERS_USERS_NULLABLE,
+    push!("nja_neg_isnull_col_mismatch", "not-in-to-anti-join", ORDERS_USERS,
         "SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users)",
-        "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
-        Expected::NoProofStrategy("NOT NULL premise missing: the inner key column is nullable"));
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.name IS NULL",
+        Expected::NoProofStrategy("IS NULL column does not match the inner (right) table's key"));
     // Isolated outer-null refusal: inner key is NOT NULL (so the inner check
     // passes) and only the outer key is nullable — LEFT JOIN+IS NULL keeps
     // NULL-key rows while NOT IN drops them.
@@ -518,6 +537,10 @@ pub fn cases() -> Vec<CaseDef> {
         "SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users WHERE EXISTS (SELECT 1 FROM products))",
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
         Expected::Unsupported("WHERE inside IN subquery"));
+    push!("nja_oos_subquery_limit", "not-in-to-anti-join", ORDERS_USERS,
+        "SELECT id, user_id, amount FROM orders WHERE user_id NOT IN (SELECT id FROM users LIMIT 1)",
+        "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
+        Expected::Unsupported("LIMIT / OFFSET / FETCH"));
 
     // ── concat-align ─────────────────────────────────────────────────────
     push!(
@@ -553,7 +576,7 @@ pub fn cases() -> Vec<CaseDef> {
         Expected::Proven
     );
     push!(
-        "cat_pos_int_lit",
+        "cat_pos_swap_operands",
         "concat-align",
         USERS3,
         "SELECT email || name FROM users",

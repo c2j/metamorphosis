@@ -2,7 +2,7 @@
 
 > 目标读者：**不写 Lean 的 Rust 工程师**。照本文走完约半天到一天；若第一次接触
 > Lean 的 tactic 失败信息，留半天调试余量，总计 ≤ 2 天。
-> 背景：`docs/lean-sql-equivalence-research.md` §10 thin slice；本 crate 是
+> 背景：伞仓 GaussDB_Heptadecagon 仓库的 `docs/lean-sql-equivalence-research.md` §10 thin slice（本仓库内无此文件）；本 crate 是
 > metamorphosis 的第三验证引擎（与 QED/VeriEQL 并列）。
 
 ## 0. 你在做什么
@@ -34,7 +34,7 @@ curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
 export PATH="$HOME/.elan/bin:$PATH"     # 建议写进 shell rc
 
 # 首次构建 sqlsem（自动拉取 Mathlib 并下载预编译 olean 缓存）
-cd lib/metamorphosis/crates/lean/sqlsem
+cd crates/lean/sqlsem
 lake build Sqlsem          # 第一次较慢；Mathlib 缓存来自 lake exe cache get 亦可
 ```
 

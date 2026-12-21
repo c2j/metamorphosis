@@ -219,16 +219,23 @@ fn run_verify_lean(
     std::process::exit(code);
 }
 
-/// Build an ordered [`metamorphosis_lean::LeanSchema`] from a JSON schema
-/// file or a directory of DDL `.sql` files.
+/// Build an ordered [`metamorphosis_lean::LeanSchema`] from a schema file
+/// (JSON or DDL, auto-detected) or a directory of DDL `.sql` files.
+///
+/// `--schema` accepts the same JSON formats the QED/VeriEQL engines take
+/// (`{"table": {"col": "type"}}` or with `columns`/`primary_key`), plus raw
+/// DDL text — detection is by first non-whitespace byte. The Lean engine is
+/// order-sensitive (column indices position into rows), so JSON-sourced DDL
+/// is emitted with deterministic (alphabetical) column order.
 fn load_lean_schema(
     schema_path: Option<PathBuf>,
     sql_dir: Option<PathBuf>,
 ) -> metamorphosis_lean::LeanSchema {
     match (schema_path, sql_dir) {
         (Some(p), None) => {
-            let ddl = read_file(&p);
-            extract_lean_schema_from_ddl(&ddl)
+            let content = read_file(&p);
+            let ddl = schema_content_to_ddl(&content, &p);
+            extract_lean_schema_from_ddl(&ddl, &p)
         }
         (None, Some(dir)) => {
             let files = match collect_sql_files(&dir) {
@@ -247,19 +254,82 @@ fn load_lean_schema(
                 all_ddl.push_str(&read_sql_file(path));
                 all_ddl.push('\n');
             }
-            extract_lean_schema_from_ddl(&all_ddl)
+            extract_lean_schema_from_ddl(&all_ddl, &dir)
         }
-        _ => {
+        (None, None) => {
             eprintln!("Error: --schema or --sql-dir is required for verify");
+            std::process::exit(1);
+        }
+        (Some(_), Some(_)) => {
+            eprintln!("Error: --schema and --sql-dir are mutually exclusive");
             std::process::exit(1);
         }
     }
 }
 
-fn extract_lean_schema_from_ddl(ddl: &str) -> metamorphosis_lean::LeanSchema {
-    let (stmt_infos, _errors) = Parser::parse_sql(ddl);
+/// Normalize a `--schema` file's content into DDL text: JSON schema maps are
+/// converted exactly like the QED/VeriEQL loaders do; anything else is taken
+/// as DDL verbatim (and validated by the parse below).
+fn schema_content_to_ddl(content: &str, path: &Path) -> String {
+    if content.trim_start().starts_with('{') {
+        let schema_map: std::collections::BTreeMap<String, TableSchemaEntry> =
+            serde_json::from_str(content).unwrap_or_else(|e| {
+                eprintln!(
+                    "Error: invalid schema JSON '{}': {} (for --engine lean the file must be schema JSON or DDL text)",
+                    path.display(),
+                    e
+                );
+                std::process::exit(1);
+            });
+        if schema_map.is_empty() {
+            eprintln!("Error: schema JSON '{}' is empty", path.display());
+            std::process::exit(1);
+        }
+        // BTreeMap + per-entry sorted columns: deterministic DDL, so the
+        // emitted column indices (and therefore artifact hashes) are stable.
+        let mut ddl = String::new();
+        for (table_name, entry) in &schema_map {
+            let mut cols: Vec<(&String, &String)> = entry.columns().iter().collect();
+            cols.sort();
+            ddl.push_str("CREATE TABLE ");
+            ddl.push_str(table_name);
+            ddl.push_str(" (");
+            let mut defs: Vec<String> = cols
+                .into_iter()
+                .map(|(name, typ)| format!("{name} {}", typ.to_uppercase()))
+                .collect();
+            if !entry.primary_key().is_empty() {
+                defs.push(format!("PRIMARY KEY ({})", entry.primary_key().join(", ")));
+            }
+            ddl.push_str(&defs.join(", "));
+            ddl.push_str(");\n");
+        }
+        ddl
+    } else {
+        content.to_string()
+    }
+}
+
+fn extract_lean_schema_from_ddl(ddl: &str, source: &Path) -> metamorphosis_lean::LeanSchema {
+    let (stmt_infos, errors) = Parser::parse_sql(ddl);
+    if !errors.is_empty() {
+        eprintln!(
+            "Error: failed to parse schema from '{}': {:?}",
+            source.display(),
+            errors
+        );
+        std::process::exit(1);
+    }
     let stmts: Vec<Statement> = stmt_infos.into_iter().map(|si| si.statement).collect();
-    metamorphosis_lean::extract_schema(&stmts)
+    let schema = metamorphosis_lean::extract_schema(&stmts);
+    if schema.tables.is_empty() {
+        eprintln!(
+            "Error: no CREATE TABLE found in schema source '{}'",
+            source.display()
+        );
+        std::process::exit(1);
+    }
+    schema
 }
 
 fn print_lean_text(result: &LeanVerifyResult) {
