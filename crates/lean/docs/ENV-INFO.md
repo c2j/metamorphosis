@@ -2,8 +2,8 @@
 
 > 由 collect-versions.sh 自动生成，用于第三方复现时核对工具链版本。
 
-- 采集时间: 2026-12-21T03:29:09Z
-- git: ca11b44 (clean)
+- 采集时间: 2026-12-21T06:01:26Z
+- git: 4923c35 (clean)
 ## 工具链
 - Lean: Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
 - Lake: Lake version 5.0.0-src+6be762c (Lean version 4.37.1)
