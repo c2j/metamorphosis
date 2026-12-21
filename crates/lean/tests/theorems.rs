@@ -253,3 +253,38 @@ fn should_emit_unicode_string_literals_verbatim() {
     );
     assert!(src.contains("theorem r_nvl_to_case_equiv"), "{src}");
 }
+
+/// Control characters (e.g. ESC) must escape to Lean's `\xHH` form: the
+/// braced `\u{…}` emitted by an earlier fix is not valid Lean 4 string
+/// syntax (`invalid hexadecimal numeral`) and turned provable pairs into
+/// Unproven. This asserts the emission AND the kernel verdict end-to-end.
+#[test]
+fn should_escape_control_chars_to_lean_xhh_and_kernel_prove() {
+    let orig = "SELECT id, NVL(name, 'a\u{1b}b') FROM users";
+    let rew = "SELECT id, CASE WHEN name IS NULL THEN 'a\u{1b}b' ELSE name END FROM users";
+    let src = emit_for(orig, rew, "nvl-to-case");
+    assert!(
+        src.contains("\"a\\x1bb\""),
+        "ESC not emitted as \\x1b:\n{src}"
+    );
+    assert!(
+        !src.contains("\\u{"),
+        "braced \\u{{…}} escape present:\n{src}"
+    );
+
+    // Kernel-level: the escaped module must type-check and prove.
+    let orig_stmt = parse_one(orig);
+    let rew_stmt = parse_one(rew);
+    let result = metamorphosis_lean::verify_with_lean(
+        &orig_stmt,
+        &rew_stmt,
+        orig,
+        rew,
+        &schema_ddl(),
+        Some("nvl-to-case"),
+    );
+    match &result {
+        metamorphosis_lean::LeanVerifyResult::Proven { .. } => {}
+        other => panic!("control-char pair did not prove: {other:?}"),
+    }
+}

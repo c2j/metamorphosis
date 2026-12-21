@@ -267,13 +267,107 @@ fn load_lean_schema(
     }
 }
 
+/// Order-preserving string→string map: captures a JSON object's entries in
+/// document order. Plain `HashMap`/`BTreeMap`/`Vec<(K, V)>` targets lose or
+/// reject object order (serde_json's Map is unordered without the
+/// `preserve_order` feature) — and the Lean engine is position-sensitive,
+/// so the JSON schema's column order must reach the DDL verbatim (fourth
+/// review N2).
+#[derive(Debug, Clone)]
+struct OrderedPairs(pub Vec<(String, String)>);
+
+impl<'de> serde::Deserialize<'de> for OrderedPairs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OrderedPairs;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object mapping names to strings")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some((k, v)) = access.next_entry::<String, String>()? {
+                    pairs.push((k, v));
+                }
+                Ok(OrderedPairs(pairs))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// JSON schema entry for the Lean engine, keeping column order as the
+/// document gives it (fourth review N2: an alphabetical reorder made the
+/// position-sensitive rules — in-to-join / not-in-to-anti-join /
+/// eliminate-select-star — fail on the standard `--schema schema.json`
+/// call).
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum LeanSchemaEntry {
+    /// `{"table": {"col": "type"}}`
+    Legacy(OrderedPairs),
+    /// `{"table": {"columns": {"col": "type"}, "primary_key": ["col"]}}`
+    Structured {
+        columns: OrderedPairs,
+        #[serde(default)]
+        primary_key: Vec<String>,
+    },
+}
+
+impl LeanSchemaEntry {
+    fn columns(&self) -> &[(String, String)] {
+        match self {
+            Self::Legacy(cols) => &cols.0,
+            Self::Structured { columns, .. } => &columns.0,
+        }
+    }
+
+    fn primary_key(&self) -> &[String] {
+        match self {
+            Self::Legacy(_) => &[],
+            Self::Structured { primary_key, .. } => primary_key,
+        }
+    }
+}
+
+/// Order-preserving whole-schema object: `{table: entry}` in document order.
+#[derive(Debug)]
+struct LeanSchemaJson(pub Vec<(String, LeanSchemaEntry)>);
+
+impl<'de> serde::Deserialize<'de> for LeanSchemaJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LeanSchemaJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON schema object mapping table names to entries")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(kv) = access.next_entry::<String, LeanSchemaEntry>()? {
+                    entries.push(kv);
+                }
+                Ok(LeanSchemaJson(entries))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
 /// Normalize a `--schema` file's content into DDL text: JSON schema maps are
-/// converted exactly like the QED/VeriEQL loaders do; anything else is taken
-/// as DDL verbatim (and validated by the parse below).
+/// converted with their document column order preserved (same JSON formats
+/// as the QED/VeriEQL loaders); anything else is taken as DDL verbatim (and
+/// validated by the parse below).
 fn schema_content_to_ddl(content: &str, path: &Path) -> String {
     if content.trim_start().starts_with('{') {
-        let schema_map: std::collections::BTreeMap<String, TableSchemaEntry> =
-            serde_json::from_str(content).unwrap_or_else(|e| {
+        let LeanSchemaJson(entries) =
+            serde_json::from_str::<LeanSchemaJson>(content).unwrap_or_else(|e| {
                 eprintln!(
                     "Error: invalid schema JSON '{}': {} (for --engine lean the file must be schema JSON or DDL text)",
                     path.display(),
@@ -281,25 +375,56 @@ fn schema_content_to_ddl(content: &str, path: &Path) -> String {
                 );
                 std::process::exit(1);
             });
-        if schema_map.is_empty() {
+        if entries.is_empty() {
             eprintln!("Error: schema JSON '{}' is empty", path.display());
             std::process::exit(1);
         }
-        // BTreeMap + per-entry sorted columns: deterministic DDL, so the
-        // emitted column indices (and therefore artifact hashes) are stable.
+        // A repeated table name takes its LAST definition, at the position of
+        // its first appearance (mirrors `extract_schema`'s later-wins rule
+        // while keeping the overall order stable).
+        let mut ordered: Vec<(String, LeanSchemaEntry)> = Vec::new();
+        for (name, entry) in entries {
+            if let Some(slot) = ordered.iter_mut().find(|(n, _)| n == &name) {
+                slot.1 = entry;
+            } else {
+                ordered.push((name, entry));
+            }
+        }
         let mut ddl = String::new();
-        for (table_name, entry) in &schema_map {
-            let mut cols: Vec<(&String, &String)> = entry.columns().iter().collect();
-            cols.sort();
+        for (table_name, entry) in &ordered {
             ddl.push_str("CREATE TABLE ");
             ddl.push_str(table_name);
             ddl.push_str(" (");
-            let mut defs: Vec<String> = cols
-                .into_iter()
-                .map(|(name, typ)| format!("{name} {}", typ.to_uppercase()))
+            // A PRIMARY KEY implies NOT NULL; the Lean engine derives its
+            // NOT NULL theorems from *column-level* constraints, so single-
+            // column keys go inline (`id INTEGER PRIMARY KEY`, matching the
+            // DDL fixtures) and composite keys get NOT NULL per column plus
+            // the table-level clause.
+            let pk = entry.primary_key();
+            let mut defs: Vec<String> = entry
+                .columns()
+                .iter()
+                .map(|(name, typ)| {
+                    let base = format!("{name} {}", typ.to_uppercase());
+                    if pk.len() > 1 && pk.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                        format!("{base} NOT NULL")
+                    } else {
+                        base
+                    }
+                })
                 .collect();
-            if !entry.primary_key().is_empty() {
-                defs.push(format!("PRIMARY KEY ({})", entry.primary_key().join(", ")));
+            match pk.len() {
+                0 => {}
+                1 => {
+                    if let Some(d) = defs.iter_mut().find(|d| {
+                        d.split_whitespace()
+                            .next()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&pk[0]))
+                    }) {
+                        d.push_str(" PRIMARY KEY");
+                    }
+                }
+                _ => defs.push(format!("PRIMARY KEY ({})", pk.join(", "))),
             }
             ddl.push_str(&defs.join(", "));
             ddl.push_str(");\n");

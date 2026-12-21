@@ -417,6 +417,8 @@ fn three_engine_benchmark() {
     md.push_str("| 维度 | QED (Z3) | VeriEQL (Z3) | Lean 4 |\n");
     md.push_str("|---|---|---|---|\n");
     // 速度由本表 stats 实算（平均 ms/条），与 §1 汇总表同源——不再硬编码
+    let lean_avg_s = wall[2] / stats[2].1.len().max(1) as u128;
+    let lean_avg_s = lean_avg_s as f64 / 1000.0;
     let speed = |i: usize| -> String {
         let n = stats[i].1.len().max(1);
         let avg = wall[i] / n as u128;
@@ -440,7 +442,7 @@ fn three_engine_benchmark() {
         "| 覆盖 | BETWEEN/部分函数不支持 | IN 子查询/LEFT JOIN 不支持 | SPJ+UNION 全覆盖 |\n",
     );
     md.push_str("| 前提显式化 | 隐式（Z3 约束） | 隐式 | **显式定理前提** |\n\n");
-    md.push_str("**关于 Lean 1-2s/条 的诚实修正**：这不是内核校验本身慢（内核校验 <100ms），而是 `lake env lean` 进程启动 + 模块 elaboration 的 CLI 粒度开销。批量化方案——将全部定理发射到一个 Lean 模块、一次 `lake build` 校验——预估 **<0.5s/条**。\n\n");
+    md.push_str(&format!("**关于 Lean 每条耗时（本次实算 {:.1}s/条，见 §1 汇总表）**：这不是内核校验本身慢（内核校验 <100ms），而是 `lake env lean` 进程启动 + 模块 elaboration 的 CLI 粒度开销。批量化方案——将全部定理发射到一个 Lean 模块、一次 `lake build` 校验——预估 **<0.5s/条**。\n\n", lean_avg_s));
     md.push_str("**选型建议**：\n\n");
     md.push_str(&format!(
         "1. **日常批量筛**：QED（毫秒级）——**仅限**纯白名单运算符规则。涉及 NVL/COALESCE/DECODE/MOD/concat 等函数的规则 **不可使用 QED**（函数族正案例假反例率 {}，不可接受）。\n",

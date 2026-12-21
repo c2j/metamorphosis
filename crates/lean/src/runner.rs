@@ -91,15 +91,17 @@ pub fn verify_with_lean(
         Some(&rel),
         Duration::from_secs(300),
     ) {
-        Ok((0, stderr)) if !stderr.contains("sorry") => LeanVerifyResult::Proven {
+        // `output` is stdout+stderr combined: Lean reports a `sorry` as a
+        // stdout warning with exit 0, so a stderr-only check never fired.
+        Ok((0, output)) if !output.contains("sorry") => LeanVerifyResult::Proven {
             elapsed_ms: started.elapsed().as_millis(),
             artifact,
         },
-        Ok((code, stderr)) => {
-            let reason = if stderr.contains("sorry") {
+        Ok((code, output)) => {
+            let reason = if output.contains("sorry") {
                 "declaration uses 'sorry' — treated as failure".to_string()
             } else {
-                excerpt(&stderr)
+                excerpt(&output)
             };
             LeanVerifyResult::Unproven {
                 reason: format!("exit {code}: {reason}"),
@@ -203,20 +205,28 @@ fn run_lake_capture(
         .spawn()
         .map_err(|e| format!("cannot spawn {}: {e}", lake.display()))?;
 
-    // Reader threads keep the pipes from filling and give us the diagnostics.
+    // Reader threads keep the pipes from filling. BOTH streams are captured:
+    // Lean writes its diagnostics (sorry warnings, proof errors) to *stdout*
+    // while exiting 0 with an empty stderr, so a stderr-only capture made
+    // the sorry guard dead code and left `Unproven` reasons empty (fourth
+    // review N1).
     let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_pipe = child.stdout.take();
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let reader = std::thread::spawn(move || {
+    let err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr_pipe.read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
-    if let Some(mut stdout_pipe) = child.stdout.take() {
+    let out_reader = stdout_pipe.map(|mut pipe| {
+        let (tx2, rx2) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
-            let mut sink = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut sink);
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx2.send(buf);
         });
-    }
+        rx2
+    });
 
     let start = Instant::now();
     let status = loop {
@@ -240,15 +250,21 @@ fn run_lake_capture(
     };
 
     let stderr = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-    let _ = reader.join();
-    Ok((
-        status.code().unwrap_or(1),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    ))
+    let _ = err_reader.join();
+    let mut stdout = Vec::new();
+    if let Some(rx2) = out_reader {
+        stdout = rx2.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    }
+    // Combined output: Lean diagnostics may land on either stream, so sorry
+    // detection and the excerpt see both.
+    let mut combined = String::from_utf8_lossy(&stderr).into_owned();
+    combined.push('\n');
+    combined.push_str(&String::from_utf8_lossy(&stdout));
+    Ok((status.code().unwrap_or(1), combined))
 }
 
-fn excerpt(stderr: &str) -> String {
-    let plain = strip_ansi(stderr);
+fn excerpt(lake_output: &str) -> String {
+    let plain = strip_ansi(lake_output);
     let lines: Vec<&str> = plain
         .lines()
         .filter(|l| {

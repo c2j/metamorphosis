@@ -103,7 +103,7 @@ bash scripts/repro.sh --skip-bench
 2. 环境版本信息采集（写入 ENV-INFO.md）
 3. `lake build Sqlsem`（语义库编译）
 4. `cargo test -p metamorphosis-lean --test case_matrix --test theorems --test corpus -- --nocapture`
-   （108 案例矩阵逐案例期望断言 + 内核校验 + theorems + corpus 发射率打印；自动再生 case-matrix.md。
+   （123 案例 = 108 案例矩阵 + 15 corpus 逐案例期望断言 + 内核校验 + theorems + corpus 发射率打印；自动再生 case-matrix.md。
    **`--skip-bench` 在此真正跳过基准**——benchmark target 不在该命令的目标集里）
 5. 全树 grep 无 sorry/axiom
 6. case-matrix.md 与提交版一致性检查（git diff 比对，不重跑测试）
@@ -146,7 +146,7 @@ bash scripts/repro.sh        # 不加 --skip-bench，含 QED/VeriEQL
   **已文档化**的 uninterpreted-function 建模边界的实证量化，非新发现；假反例率按多口径
   实算见 engine-comparison.md §4.1）；
 - VeriEQL 在 UNION 上给出 proven 但 IN 子查询给出 unknown；
-- Lean 列的 Equivalent 数与 case_matrix 的 Proven 数一致（47 正案例内核全过）；
+- Lean 列的 Equivalent 数 = 54（47 条 case-matrix Proven + 7 条 corpus Program；engine-comparison 表含 corpus 行）；
   definitional-rfl 类规则的行带 `(definitional rfl)` 限定，引用时不可当作实质语义等价。
 
 ## 已知边界与口径

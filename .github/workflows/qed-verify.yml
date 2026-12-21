@@ -8,6 +8,7 @@ on:
       - "crates/core/**"
       - "crates/rules/**"
       - "crates/lean/**"
+      - "crates/cli/**"
       - "Cargo.toml"
       - "Cargo.lock"
   pull_request:
@@ -17,6 +18,7 @@ on:
       - "crates/core/**"
       - "crates/rules/**"
       - "crates/lean/**"
+      - "crates/cli/**"
   workflow_dispatch:
 
 env:
@@ -57,12 +59,20 @@ jobs:
           curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: Cache sqlsem lake build (Mathlib oleans)
+      # Cache the Mathlib olean archive (~/.cache/mathlib, what
+      # `lake exe cache get!` downloads into) plus the dependency repo
+      # checkouts — NOT the whole `.lake` build tree: `.lake` grows to ~7.6G
+      # and a key including Sqlsem/*.lean would mint a fresh giant entry per
+      # semantic-lib edit, evicting the cargo cache (fourth review, 磨光 3).
+      # Sqlsem itself rebuilds from source each run (seconds).
+      - name: Cache Mathlib olean archive + lake package repos
         uses: actions/cache@v4
         with:
-          path: crates/lean/sqlsem/.lake
-          key: ${{ runner.os }}-sqlsem-${{ hashFiles('crates/lean/sqlsem/lean-toolchain', 'crates/lean/sqlsem/lakefile.lean', 'crates/lean/sqlsem/Sqlsem/*.lean') }}
-          restore-keys: ${{ runner.os }}-sqlsem-
+          path: |
+            ~/.cache/mathlib
+            crates/lean/sqlsem/.lake/packages
+          key: ${{ runner.os }}-mathlib-${{ hashFiles('crates/lean/sqlsem/lean-toolchain', 'crates/lean/sqlsem/lakefile.lean') }}
+          restore-keys: ${{ runner.os }}-mathlib-
 
       - name: Fetch Mathlib prebuilt cache (fail explicitly on failure)
         run: |

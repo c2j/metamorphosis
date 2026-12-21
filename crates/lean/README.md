@@ -41,7 +41,8 @@ crates/lean/
 # 三引擎之一（与前两个引擎同样的两个 SQL 文件 + schema）
 metamorphosis verify orig.sql rew.sql --engine lean --rule between-to-eq --sql-dir schema/
 # --schema 亦接受 schema JSON（与 QED/VeriEQL 同格式）或 DDL 文本（自动识别）
-# 结果：✓ Equivalent（内核校验；端到端 ~1-2s/条，主开销是 lake env lean 进程启动，
+# 结果：✓ Equivalent（内核校验；端到端秒级/条，实算值随环境浮动，
+#      见 docs/engine-comparison.md §4.2——主开销是 lake env lean 进程启动，
 #      非内核校验本身——内核校验 <100ms）
 #      ? Unproven（定理被内核拒绝：语义缺口或前提缺失）
 #      × Unsupported（SPJ 面外）/ × NoProofStrategy（该规则暂无证明策略）

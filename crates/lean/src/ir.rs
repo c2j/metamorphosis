@@ -112,10 +112,14 @@ pub enum LRel {
 /// Escape a Rust string for a Lean string literal.
 ///
 /// Lean module sources are UTF-8, so printable non-ASCII characters (中文,
-/// emoji, …) are emitted verbatim and stay lossless — the previous `\xNN`
+/// emoji, …) are emitted verbatim and stay lossless — the original `\xNN`
 /// byte escape truncated multi-byte code points to their low byte, silently
 /// rewriting the string the theorem was stated over. Only `"`, `\`, and
-/// control characters are escaped; controls use Lean's `\u{…}` escape.
+/// control characters are escaped. Control characters use Lean's `\xHH`
+/// form: Lean 4 accepts `\xHH` and the four-digit `\uHHHH` but *not* the
+/// braced `\u{…}` (that form is a compile error — `invalid hexadecimal
+/// numeral`); every `char::is_control` (Cc) code point is ≤ 0xFF, so two
+/// hex digits are sufficient.
 pub fn lean_escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
@@ -125,7 +129,7 @@ pub fn lean_escape_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
             c => out.push(c),
         }
     }
