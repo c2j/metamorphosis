@@ -103,3 +103,43 @@ fn not_in_to_anti_join_equivalent_via_json_and_ddl_schema() {
         "SELECT orders.id, orders.user_id, orders.amount FROM orders LEFT JOIN users ON users.id = orders.user_id WHERE users.id IS NULL",
     );
 }
+
+/// A single-column `primary_key` naming a column that does not exist was
+/// silently dropped (quietly weakening the schema); it must fail loudly
+/// instead (fifth review §二.4). This error path exits before any lake
+/// invocation, so the test runs without a Lean toolchain.
+#[test]
+fn pk_naming_missing_column_fails_loudly() {
+    let tmp = tempfile::Builder::new()
+        .prefix("lean_cli_bogus_pk")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path().to_string_lossy().into_owned();
+    std::fs::write(tmp.path().join("orig_nvl.sql"), "SELECT id FROM users").unwrap();
+    std::fs::write(tmp.path().join("rew_nvl.sql"), "SELECT id FROM users").unwrap();
+    std::fs::write(
+        tmp.path().join("bogus_pk.json"),
+        r#"{"users": {"columns": {"id": "INTEGER", "name": "VARCHAR(100)"}, "primary_key": ["email"]}}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_metamorphosis"))
+        .args([
+            "verify",
+            &format!("{dir}/orig_nvl.sql"),
+            &format!("{dir}/rew_nvl.sql"),
+            "--engine",
+            "lean",
+            "--rule",
+            "nvl-to-case",
+            "--schema",
+            &format!("{dir}/bogus_pk.json"),
+        ])
+        .output()
+        .expect("spawn metamorphosis binary");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("primary_key column 'email' not found"),
+        "expected an explicit missing-pk-column error, got: {stderr}"
+    );
+}

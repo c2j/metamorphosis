@@ -70,7 +70,7 @@ EOF
 ./target/debug/metamorphosis verify /tmp/orig.sql /tmp/rew.sql --engine lean --rule nvl-to-case --schema /tmp/schema.sql
 # 预期输出: "✓ Equivalent (Lean kernel-checked in …ms)"
 # --schema 契约（三引擎一致）：接受 schema JSON（{"users": {"id": "INTEGER", …}}，
-# 列序按字母序确定，与 QED/VeriEQL 同一格式）或 DDL 文本（按首字符自动识别）；
+# 列序按 schema 声明序（插入序），与 QED/VeriEQL 同一格式）或 DDL 文本（按首字符自动识别）；
 # JSON/DDL 解析失败会显式报错并以退出码 1 终止，不会静默吞掉。
 
 # 3. 抽一条定理在 Lean 里 #print axioms 核验

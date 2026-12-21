@@ -226,7 +226,7 @@ fn run_verify_lean(
 /// (`{"table": {"col": "type"}}` or with `columns`/`primary_key`), plus raw
 /// DDL text — detection is by first non-whitespace byte. The Lean engine is
 /// order-sensitive (column indices position into rows), so JSON-sourced DDL
-/// is emitted with deterministic (alphabetical) column order.
+/// preserves the schema's declaration (insertion) order.
 fn load_lean_schema(
     schema_path: Option<PathBuf>,
     sql_dir: Option<PathBuf>,
@@ -406,7 +406,13 @@ fn schema_content_to_ddl(content: &str, path: &Path) -> String {
                 .iter()
                 .map(|(name, typ)| {
                     let base = format!("{name} {}", typ.to_uppercase());
-                    if pk.len() > 1 && pk.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                    // Composite keys: NOT NULL per pk column — but skip when
+                    // the declared type already carries it (avoids
+                    // `NOT NULL NOT NULL`).
+                    if pk.len() > 1
+                        && pk.iter().any(|c| c.eq_ignore_ascii_case(name))
+                        && !base.contains("NOT NULL")
+                    {
                         format!("{base} NOT NULL")
                     } else {
                         base
@@ -416,12 +422,23 @@ fn schema_content_to_ddl(content: &str, path: &Path) -> String {
             match pk.len() {
                 0 => {}
                 1 => {
-                    if let Some(d) = defs.iter_mut().find(|d| {
+                    // A pk naming a column that does not exist was silently
+                    // dropped, quietly weakening the schema — fail loudly
+                    // instead (fifth review §二.4).
+                    match defs.iter_mut().find(|d| {
                         d.split_whitespace()
                             .next()
                             .is_some_and(|n| n.eq_ignore_ascii_case(&pk[0]))
                     }) {
-                        d.push_str(" PRIMARY KEY");
+                        Some(d) => d.push_str(" PRIMARY KEY"),
+                        None => {
+                            eprintln!(
+                                "Error: schema JSON '{}': primary_key column '{}' not found among the columns of table '{table_name}'",
+                                path.display(),
+                                pk[0]
+                            );
+                            std::process::exit(1);
+                        }
                     }
                 }
                 _ => defs.push(format!("PRIMARY KEY ({})", pk.join(", "))),

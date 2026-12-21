@@ -59,18 +59,16 @@ jobs:
           curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      # Cache the Mathlib olean archive (~/.cache/mathlib, what
-      # `lake exe cache get!` downloads into) plus the dependency repo
-      # checkouts — NOT the whole `.lake` build tree: `.lake` grows to ~7.6G
-      # and a key including Sqlsem/*.lean would mint a fresh giant entry per
-      # semantic-lib edit, evicting the cargo cache (fourth review, 磨光 3).
-      # Sqlsem itself rebuilds from source each run (seconds).
-      - name: Cache Mathlib olean archive + lake package repos
+      # Cache ONLY the Mathlib olean archive (~/.cache/mathlib, ~845M).
+      # Caching `.lake/packages` as well pulled in the unpacked Mathlib build
+      # (~7.0G) — ~8.05G per entry, near GitHub's 10GB repo quota (fifth
+      # review §二.1). `lake` re-resolves and re-fetches the package repos on
+      # the cold runner; the olean archive is the expensive part. Sqlsem
+      # itself rebuilds from source each run (seconds).
+      - name: Cache Mathlib olean archive
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cache/mathlib
-            crates/lean/sqlsem/.lake/packages
+          path: ~/.cache/mathlib
           key: ${{ runner.os }}-mathlib-${{ hashFiles('crates/lean/sqlsem/lean-toolchain', 'crates/lean/sqlsem/lakefile.lean') }}
           restore-keys: ${{ runner.os }}-mathlib-
 
@@ -80,7 +78,12 @@ jobs:
           # No silent fallback: if the prebuilt Mathlib cache cannot be
           # fetched, fail here — falling through would silently slide into a
           # 2-3h full Mathlib source build that eats the job timeout anyway.
-          lake exe cache get!
+          # Non-force `get`: with a restored ~/.cache/mathlib it skips the
+          # already-present .ltar downloads and already-unpacked oleans
+          # (`get!` would force-redownload all 9211 files and rewrite their
+          # mtimes on every run, making the restored cache useless — fifth
+          # review §二.1).
+          lake exe cache get
           lake build Sqlsem
 
       - name: Build

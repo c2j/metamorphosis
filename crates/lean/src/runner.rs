@@ -80,7 +80,14 @@ pub fn verify_with_lean(
         };
     }
 
-    // Type-check the generated module.
+    // Type-check the generated module. Timeout is configurable for
+    // high-load hosts where a single elaboration can exceed the default
+    // (fifth review §二.3: load≈46 made one case time out at 300s; the same
+    // case proved in 14.8s once load dropped). No retry — fail stays simple.
+    let timeout_secs = std::env::var("SQLSEM_LEAN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300);
     let rel = artifact
         .strip_prefix(&sqlsem)
         .unwrap_or(&artifact)
@@ -89,7 +96,7 @@ pub fn verify_with_lean(
         &sqlsem,
         &["env", "lean"],
         Some(&rel),
-        Duration::from_secs(300),
+        Duration::from_secs(timeout_secs),
     ) {
         // `output` is stdout+stderr combined: Lean reports a `sorry` as a
         // stdout warning with exit 0, so a stderr-only check never fired.
