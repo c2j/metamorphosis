@@ -1,15 +1,18 @@
-//! `verify` subcommand — uses embedded Z3 SMT solver to prove semantic
-//! equivalence between two SQL queries.
+//! `verify` subcommand — proves semantic equivalence between two SQL queries.
 //!
-//! Supports two verification engines:
-//! - **qed** (default): metamorphosis-qed prover with rich schema constraints
+//! Supports three verification engines:
+//! - **qed** (default): metamorphosis-qed prover with embedded Z3
 //! - **verieql**: bounded equivalence verification (OOPSLA 2024 algorithm)
+//! - **lean**: ogsql2lean — emits a Lean 4 equivalence theorem against the
+//!   `sqlsem` semantic library and kernel-checks it with `lake env lean`
+//!   (zero Z3 dependency; requires `--rule` with a provable rule id)
 //!
 //! Requires DDL schema (via `--sql-dir` or `--schema` JSON).
 
 use std::path::{Path, PathBuf};
 
 use metamorphosis_core::extractor::collect_sql_files;
+use metamorphosis_lean::LeanVerifyResult;
 use metamorphosis_qed::prover::ProverConfig;
 use metamorphosis_qed::schema::{extract_rich_schema, RichSchema};
 use metamorphosis_qed::verify::{verify_rewrite, VerificationResult};
@@ -23,9 +26,10 @@ use serde::Deserialize;
 pub enum Engine {
     Qed,
     Verieql,
+    Lean,
 }
 
-/// Options shared by both verification engines.
+/// Options shared by all verification engines.
 pub struct VerifyOptions<'a> {
     /// Output format: `"text"` or `"json"`.
     pub output: &'a str,
@@ -33,6 +37,8 @@ pub struct VerifyOptions<'a> {
     pub bound: usize,
     /// Exit with status 2 when the result is inconclusive (Unknown/Timeout).
     pub fail_on_inconclusive: bool,
+    /// Rule id selecting the Lean proof strategy (`--rule`).
+    pub rule: Option<&'a str>,
 }
 
 /// A table's schema entry in JSON — supports both legacy and new formats.
@@ -103,6 +109,15 @@ pub fn run_verify(
         Engine::Verieql => {
             run_verify_verieql(&original_sql, &rewritten_sql, schema_path, sql_dir, &opts)
         }
+        Engine::Lean => run_verify_lean(
+            &original_sql,
+            &original,
+            &rewritten_sql,
+            &rewritten,
+            schema_path,
+            sql_dir,
+            &opts,
+        ),
     }
 }
 
@@ -158,6 +173,380 @@ fn exit_with_qed_code(result: &VerificationResult, fail_on_inconclusive: bool) -
         _ => 0,
     };
     std::process::exit(code);
+}
+
+// ── Lean engine (ogsql2lean — third engine, kernel-checked) ─────────────
+
+/// Run the Lean engine: build a `LeanSchema` from the DDL, emit the theorem
+/// module, and kernel-check it with `lake env lean`.
+///
+/// Exit-code contract: `0` = proven (kernel-checked); `1` = Unproven (the
+/// theorem was rejected — a real semantics gap or missing premise) or
+/// toolchain failure; `2` = Unsupported (outside the verified SPJ slice) or
+/// no proof strategy for the rule. Text/JSON output mirrors the QED engine.
+fn run_verify_lean(
+    original_sql: &str,
+    original_path: &Path,
+    rewritten_sql: &str,
+    rewritten_path: &Path,
+    schema_path: Option<PathBuf>,
+    sql_dir: Option<PathBuf>,
+    opts: &VerifyOptions<'_>,
+) {
+    let schema = load_lean_schema(schema_path, sql_dir);
+    let orig_stmt = parse_single_query(original_sql, original_path);
+    let rew_stmt = parse_single_query(rewritten_sql, rewritten_path);
+
+    let result = metamorphosis_lean::verify_with_lean(
+        &orig_stmt,
+        &rew_stmt,
+        original_sql,
+        rewritten_sql,
+        &schema,
+        opts.rule,
+    );
+
+    match opts.output {
+        "json" => print_lean_json(&result),
+        _ => print_lean_text(&result),
+    }
+
+    let code = match &result {
+        LeanVerifyResult::Proven { .. } => 0,
+        LeanVerifyResult::Unproven { .. } | LeanVerifyResult::ToolchainError { .. } => 1,
+        _ => 2,
+    };
+    std::process::exit(code);
+}
+
+/// Build an ordered [`metamorphosis_lean::LeanSchema`] from a schema file
+/// (JSON or DDL, auto-detected) or a directory of DDL `.sql` files.
+///
+/// `--schema` accepts the same JSON formats the QED/VeriEQL engines take
+/// (`{"table": {"col": "type"}}` or with `columns`/`primary_key`), plus raw
+/// DDL text — detection is by first non-whitespace byte. The Lean engine is
+/// order-sensitive (column indices position into rows), so JSON-sourced DDL
+/// preserves the schema's declaration (insertion) order.
+fn load_lean_schema(
+    schema_path: Option<PathBuf>,
+    sql_dir: Option<PathBuf>,
+) -> metamorphosis_lean::LeanSchema {
+    match (schema_path, sql_dir) {
+        (Some(p), None) => {
+            let content = read_file(&p);
+            let ddl = schema_content_to_ddl(&content, &p);
+            extract_lean_schema_from_ddl(&ddl, &p)
+        }
+        (None, Some(dir)) => {
+            let files = match collect_sql_files(&dir) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!(
+                        "Error: cannot scan schema directory '{}': {}",
+                        dir.display(),
+                        e
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let mut all_ddl = String::new();
+            for path in &files {
+                all_ddl.push_str(&read_sql_file(path));
+                all_ddl.push('\n');
+            }
+            extract_lean_schema_from_ddl(&all_ddl, &dir)
+        }
+        (None, None) => {
+            eprintln!("Error: --schema or --sql-dir is required for verify");
+            std::process::exit(1);
+        }
+        (Some(_), Some(_)) => {
+            eprintln!("Error: --schema and --sql-dir are mutually exclusive");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Order-preserving string→string map: captures a JSON object's entries in
+/// document order. Plain `HashMap`/`BTreeMap`/`Vec<(K, V)>` targets lose or
+/// reject object order (serde_json's Map is unordered without the
+/// `preserve_order` feature) — and the Lean engine is position-sensitive,
+/// so the JSON schema's column order must reach the DDL verbatim (fourth
+/// review N2).
+#[derive(Debug, Clone)]
+struct OrderedPairs(pub Vec<(String, String)>);
+
+impl<'de> serde::Deserialize<'de> for OrderedPairs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OrderedPairs;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object mapping names to strings")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some((k, v)) = access.next_entry::<String, String>()? {
+                    pairs.push((k, v));
+                }
+                Ok(OrderedPairs(pairs))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// JSON schema entry for the Lean engine, keeping column order as the
+/// document gives it (fourth review N2: an alphabetical reorder made the
+/// position-sensitive rules — in-to-join / not-in-to-anti-join /
+/// eliminate-select-star — fail on the standard `--schema schema.json`
+/// call).
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum LeanSchemaEntry {
+    /// `{"table": {"col": "type"}}`
+    Legacy(OrderedPairs),
+    /// `{"table": {"columns": {"col": "type"}, "primary_key": ["col"]}}`
+    Structured {
+        columns: OrderedPairs,
+        #[serde(default)]
+        primary_key: Vec<String>,
+    },
+}
+
+impl LeanSchemaEntry {
+    fn columns(&self) -> &[(String, String)] {
+        match self {
+            Self::Legacy(cols) => &cols.0,
+            Self::Structured { columns, .. } => &columns.0,
+        }
+    }
+
+    fn primary_key(&self) -> &[String] {
+        match self {
+            Self::Legacy(_) => &[],
+            Self::Structured { primary_key, .. } => primary_key,
+        }
+    }
+}
+
+/// Order-preserving whole-schema object: `{table: entry}` in document order.
+#[derive(Debug)]
+struct LeanSchemaJson(pub Vec<(String, LeanSchemaEntry)>);
+
+impl<'de> serde::Deserialize<'de> for LeanSchemaJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LeanSchemaJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON schema object mapping table names to entries")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(kv) = access.next_entry::<String, LeanSchemaEntry>()? {
+                    entries.push(kv);
+                }
+                Ok(LeanSchemaJson(entries))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Normalize a `--schema` file's content into DDL text: JSON schema maps are
+/// converted with their document column order preserved (same JSON formats
+/// as the QED/VeriEQL loaders); anything else is taken as DDL verbatim (and
+/// validated by the parse below).
+fn schema_content_to_ddl(content: &str, path: &Path) -> String {
+    if content.trim_start().starts_with('{') {
+        let LeanSchemaJson(entries) =
+            serde_json::from_str::<LeanSchemaJson>(content).unwrap_or_else(|e| {
+                eprintln!(
+                    "Error: invalid schema JSON '{}': {} (for --engine lean the file must be schema JSON or DDL text)",
+                    path.display(),
+                    e
+                );
+                std::process::exit(1);
+            });
+        if entries.is_empty() {
+            eprintln!("Error: schema JSON '{}' is empty", path.display());
+            std::process::exit(1);
+        }
+        // A repeated table name takes its LAST definition, at the position of
+        // its first appearance (mirrors `extract_schema`'s later-wins rule
+        // while keeping the overall order stable).
+        let mut ordered: Vec<(String, LeanSchemaEntry)> = Vec::new();
+        for (name, entry) in entries {
+            if let Some(slot) = ordered.iter_mut().find(|(n, _)| n == &name) {
+                slot.1 = entry;
+            } else {
+                ordered.push((name, entry));
+            }
+        }
+        let mut ddl = String::new();
+        for (table_name, entry) in &ordered {
+            ddl.push_str("CREATE TABLE ");
+            ddl.push_str(table_name);
+            ddl.push_str(" (");
+            // A PRIMARY KEY implies NOT NULL; the Lean engine derives its
+            // NOT NULL theorems from *column-level* constraints, so single-
+            // column keys go inline (`id INTEGER PRIMARY KEY`, matching the
+            // DDL fixtures) and composite keys get NOT NULL per column plus
+            // the table-level clause.
+            let pk = entry.primary_key();
+            let mut defs: Vec<String> = entry
+                .columns()
+                .iter()
+                .map(|(name, typ)| {
+                    let base = format!("{name} {}", typ.to_uppercase());
+                    // Composite keys: NOT NULL per pk column — but skip when
+                    // the declared type already carries it (avoids
+                    // `NOT NULL NOT NULL`).
+                    if pk.len() > 1
+                        && pk.iter().any(|c| c.eq_ignore_ascii_case(name))
+                        && !base.contains("NOT NULL")
+                    {
+                        format!("{base} NOT NULL")
+                    } else {
+                        base
+                    }
+                })
+                .collect();
+            match pk.len() {
+                0 => {}
+                1 => {
+                    // A pk naming a column that does not exist was silently
+                    // dropped, quietly weakening the schema — fail loudly
+                    // instead (fifth review §二.4).
+                    match defs.iter_mut().find(|d| {
+                        d.split_whitespace()
+                            .next()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&pk[0]))
+                    }) {
+                        Some(d) => d.push_str(" PRIMARY KEY"),
+                        None => {
+                            eprintln!(
+                                "Error: schema JSON '{}': primary_key column '{}' not found among the columns of table '{table_name}'",
+                                path.display(),
+                                pk[0]
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => defs.push(format!("PRIMARY KEY ({})", pk.join(", "))),
+            }
+            ddl.push_str(&defs.join(", "));
+            ddl.push_str(");\n");
+        }
+        ddl
+    } else {
+        content.to_string()
+    }
+}
+
+fn extract_lean_schema_from_ddl(ddl: &str, source: &Path) -> metamorphosis_lean::LeanSchema {
+    let (stmt_infos, errors) = Parser::parse_sql(ddl);
+    if !errors.is_empty() {
+        eprintln!(
+            "Error: failed to parse schema from '{}': {:?}",
+            source.display(),
+            errors
+        );
+        std::process::exit(1);
+    }
+    let stmts: Vec<Statement> = stmt_infos.into_iter().map(|si| si.statement).collect();
+    let schema = metamorphosis_lean::extract_schema(&stmts);
+    if schema.tables.is_empty() {
+        eprintln!(
+            "Error: no CREATE TABLE found in schema source '{}'",
+            source.display()
+        );
+        std::process::exit(1);
+    }
+    schema
+}
+
+fn print_lean_text(result: &LeanVerifyResult) {
+    match result {
+        LeanVerifyResult::Proven {
+            elapsed_ms,
+            artifact,
+        } => {
+            println!("✓ Equivalent (Lean kernel-checked in {elapsed_ms}ms)");
+            println!("  Theorem: {}", artifact.display());
+        }
+        LeanVerifyResult::Unproven { reason, artifact } => {
+            println!("? Unproven (theorem rejected — unprovable or premise missing)");
+            println!("  {reason}");
+            println!("  Module: {}", artifact.display());
+        }
+        LeanVerifyResult::Unsupported { reason } => {
+            println!("× Unsupported (outside verified slice): {reason}");
+        }
+        LeanVerifyResult::NoProofStrategy { reason } => {
+            println!("× No proof strategy: {reason}");
+            println!(
+                "× No proof strategy for this rule — provable rules: {:?}",
+                metamorphosis_lean::PROVABLE_RULES
+            );
+        }
+        LeanVerifyResult::ToolchainError { message } => {
+            println!("× Lean toolchain error: {message}");
+        }
+    }
+}
+
+fn print_lean_json(result: &LeanVerifyResult) {
+    let (outcome, extra): (&str, serde_json::Value) = match result {
+        LeanVerifyResult::Proven {
+            elapsed_ms,
+            artifact,
+        } => (
+            "Equivalent",
+            serde_json::json!({
+                "elapsed_ms": elapsed_ms,
+                "theorem": artifact.display().to_string(),
+            }),
+        ),
+        LeanVerifyResult::Unproven { reason, artifact } => (
+            "Unproven",
+            serde_json::json!({
+                "reason": reason,
+                "theorem": artifact.display().to_string(),
+            }),
+        ),
+        LeanVerifyResult::Unsupported { reason } => {
+            ("Unsupported", serde_json::json!({ "reason": reason }))
+        }
+        LeanVerifyResult::NoProofStrategy { reason } => (
+            "NoProofStrategy",
+            serde_json::json!({ "reason": reason, "provable_rules": metamorphosis_lean::PROVABLE_RULES }),
+        ),
+        LeanVerifyResult::ToolchainError { message } => {
+            ("ToolchainError", serde_json::json!({ "reason": message }))
+        }
+    };
+    let mut obj = serde_json::json!({
+        "result": outcome,
+        "engine": "lean",
+    });
+    if let Some(fields) = extra.as_object() {
+        for (k, v) in fields {
+            obj[k] = v.clone();
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&obj).expect("JSON serialization failed")
+    );
 }
 
 // ── VeriEQL engine ──────────────────────────────────────────────────────

@@ -1,0 +1,5 @@
+# Generated per-verification Lean modules (written by ogsql2lean / verify --engine lean)
+/Generated/
+
+# Lake build artifacts
+/.lake/

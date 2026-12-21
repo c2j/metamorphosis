@@ -7,6 +7,8 @@ on:
       - "crates/qed/**"
       - "crates/core/**"
       - "crates/rules/**"
+      - "crates/lean/**"
+      - "crates/cli/**"
       - "Cargo.toml"
       - "Cargo.lock"
   pull_request:
@@ -15,6 +17,8 @@ on:
       - "crates/qed/**"
       - "crates/core/**"
       - "crates/rules/**"
+      - "crates/lean/**"
+      - "crates/cli/**"
   workflow_dispatch:
 
 env:
@@ -24,6 +28,9 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Lean kernel checks + Mathlib cache warm-up are slow on a cold runner;
+    # a runaway full-Mathlib source build must hit this ceiling, not stall.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -43,10 +50,46 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      # crates/lean kernel-checks its theorems with `lake env lean` (no Lean
+      # on the runner => case_matrix fails). Install the pinned toolchain and
+      # warm the sqlsem/Mathlib build so `cargo test --workspace` stays green
+      # AND keeps its strictness (kernel-checked proofs still run here).
+      - name: Install elan (Lean toolchain manager)
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # Cache ONLY the Mathlib olean archive (~/.cache/mathlib, ~845M).
+      # Caching `.lake/packages` as well pulled in the unpacked Mathlib build
+      # (~7.0G) — ~8.05G per entry, near GitHub's 10GB repo quota (fifth
+      # review §二.1). `lake` re-resolves and re-fetches the package repos on
+      # the cold runner; the olean archive is the expensive part. Sqlsem
+      # itself rebuilds from source each run (seconds).
+      - name: Cache Mathlib olean archive
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mathlib
+          key: ${{ runner.os }}-mathlib-${{ hashFiles('crates/lean/sqlsem/lean-toolchain', 'crates/lean/sqlsem/lakefile.lean') }}
+          restore-keys: ${{ runner.os }}-mathlib-
+
+      - name: Fetch Mathlib prebuilt cache (fail explicitly on failure)
+        run: |
+          cd crates/lean/sqlsem
+          # No silent fallback: if the prebuilt Mathlib cache cannot be
+          # fetched, fail here — falling through would silently slide into a
+          # 2-3h full Mathlib source build that eats the job timeout anyway.
+          # Non-force `get`: with a restored ~/.cache/mathlib it skips the
+          # already-present .ltar downloads and already-unpacked oleans
+          # (`get!` would force-redownload all 9211 files and rewrite their
+          # mtimes on every run, making the restored cache useless — fifth
+          # review §二.1).
+          lake exe cache get
+          lake build Sqlsem
+
       - name: Build
         run: cargo build --workspace
 
-      - name: Run all tests (including Z3 E2E)
+      - name: Run all tests (including Z3 E2E and Lean kernel checks)
         run: cargo test --workspace
 
   lint:

@@ -1,0 +1,4 @@
+# Lake build artifacts
+sqlsem/.lake/
+sqlsem/Generated/
+sqlsem/lake-manifest.json
